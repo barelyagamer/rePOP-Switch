@@ -1,0 +1,11 @@
+# Never commit game files, saves, keys or builds (the NRO goes in Releases).
+*.nro
+*.elf
+game/
+saves/
+*.xbe
+*.iso
+*.xiso
+prod.keys
+title.keys
+.DS_Store
