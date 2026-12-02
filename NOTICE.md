@@ -7,7 +7,8 @@
 | reSOT: recompiled game runtime, Xbox runtime glue, options and game hooks | MIT (reSOT's own code) | https://github.com/FulGerNet/rePOP |
 | xboxrecomp 0.13.1 (vendored in reSOT) | MIT | https://github.com/sp00nznet/xboxrecomp |
 | APU and NV2A register files derived from xemu | LGPL-2.1-or-later | https://github.com/xemu-project/xemu |
-| Switch host approach and small pieces from street2-nx | GPL-3.0 | street2-nx |
+| Switch host approach and small pieces from street2-nx (xsaja) | GPL-3.0 | https://github.com/xsaja/street2-nx |
+| Performance ideas from brextreme-nx (xsaja); studied as a reference, no code used | (none used) | https://github.com/xsaja/brextreme-nx |
 | libnx, deko3d | ISC / zlib | https://github.com/switchbrew/libnx, https://github.com/devkitPro/deko3d |
 | SPIRV-Cross | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Cross |
 | glslang | BSD-3-Clause and others | https://github.com/KhronosGroup/glslang |
