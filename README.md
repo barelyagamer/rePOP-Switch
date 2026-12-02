@@ -108,7 +108,10 @@ See [NOTICE.md](NOTICE.md) for the full list.
 - **reSOT** by FulGerNet / theLlamaNet: the recompilation, Xbox runtime, Windows and Android ports.
   MIT licence for reSOT's own code.
 - **xboxrecomp** (MIT), with parts derived from **xemu** (LGPL-2.1-or-later).
-- The Switch host borrows its approach and small pieces from **street2-nx** (GPL-3.0).
+- The Switch host borrows its approach and small pieces from
+  [**street2-nx**](https://github.com/xsaja/street2-nx) by xsaja (GPL-3.0).
+- Performance ideas from [**brextreme-nx**](https://github.com/xsaja/brextreme-nx) by xsaja
+  (studied as a reference; no code used).
 - **libnx** and **deko3d** (devkitPro), **SPIRV-Cross**, **glslang**, **SDL3** headers.
 - Prince of Persia: The Sands of Time is © Ubisoft. This project is not affiliated with or
   endorsed by Ubisoft or Nintendo.
