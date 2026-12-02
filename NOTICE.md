@@ -1,0 +1,21 @@
+# Notices
+
+`rePOP.nro` (the Switch build in this repository's Releases) is built from the following software.
+
+| Component | Licence | Source |
+| --- | --- | --- |
+| reSOT: recompiled game runtime, Xbox runtime glue, options and game hooks | MIT (reSOT's own code) | https://github.com/FulGerNet/rePOP |
+| xboxrecomp 0.13.1 (vendored in reSOT) | MIT | https://github.com/sp00nznet/xboxrecomp |
+| APU and NV2A register files derived from xemu | LGPL-2.1-or-later | https://github.com/xemu-project/xemu |
+| Switch host approach and small pieces from street2-nx | GPL-3.0 | street2-nx |
+| libnx, deko3d | ISC / zlib | https://github.com/switchbrew/libnx, https://github.com/devkitPro/deko3d |
+| SPIRV-Cross | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Cross |
+| glslang | BSD-3-Clause and others | https://github.com/KhronosGroup/glslang |
+| SDL3 headers | zlib | https://github.com/libsdl-org/SDL |
+
+The code lifted from the game by reSOT stays derived from the original game and is not covered by
+any of these licences.
+
+Prince of Persia: The Sands of Time is © Ubisoft Entertainment. Nintendo Switch is a trademark of
+Nintendo. This project is not affiliated with or endorsed by Ubisoft, Nintendo or the reSOT authors.
+No game files are included.
