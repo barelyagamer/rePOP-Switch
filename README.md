@@ -135,6 +135,12 @@ See [NOTICE.md](NOTICE.md) for the full list.
   [**street2-nx**](https://github.com/xsaja/street2-nx) by xsaja (GPL-3.0).
 - Performance ideas from [**brextreme-nx**](https://github.com/xsaja/brextreme-nx) by xsaja
   (studied as a reference; no code used).
+- The PGO speed-up (profile-guided optimisation) and LTO setup follow
+  [**renut_nx_ultimate_base**](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) by
+  ChanseyIsTheBest (GPL-3.0): `port/switch/src/pgo_switch.c` is adapted from its `banjo_pgo.cpp`
+  (from [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx)), and `port/switch/tools/pgo_merge.py`
+  from its `pgo_merge.py` and `pgo_summary.py`. The method comes from
+  [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) by StevensND.
 - **libnx** and **deko3d** (devkitPro), **SPIRV-Cross**, **glslang**, **SDL3** headers.
 - **zlib** (boot splash).
 - Prince of Persia: The Sands of Time is © Ubisoft. This project is not affiliated with or

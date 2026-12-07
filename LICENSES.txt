@@ -6,7 +6,8 @@ is © Ubisoft Entertainment; Nintendo Switch is a trademark of Nintendo. This pr
 Ubisoft, Nintendo or the reSOT authors.
 
 rePOP is built on reSOT (https://github.com/FulGerNet/rePOP, MIT). Its Switch host takes its approach and
-small pieces from street2-nx (xsaja, https://github.com/xsaja/street2-nx, GPL-3.0), so the Switch port's
+small pieces from street2-nx (xsaja, https://github.com/xsaja/street2-nx, GPL-3.0), and its PGO tools from
+renut_nx_ultimate_base (ChanseyIsTheBest, GPL-3.0), so the Switch port's
 own code (port/switch/ and the Switch changes elsewhere) is licensed under the GNU General Public License
 version 3 (the LICENSE file of this repository, https://www.gnu.org/licenses/gpl-3.0.html). The parts
 below keep their own licenses.
@@ -572,6 +573,13 @@ That's all there is to it!
 ==================== street2-nx (xsaja, https://github.com/xsaja/street2-nx): GPL-3.0, the LICENSE file of this repository ====================
 
 (full text: LICENSE)
+
+==================== renut_nx_ultimate_base (ChanseyIsTheBest, https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base): GPL-3.0, the LICENSE file of this repository ====================
+
+port/switch/src/pgo_switch.c is adapted from its app/src/banjo_pgo.cpp (from sa2-nx,
+https://github.com/ChanseyIsTheBest/sa2-nx, GPL-3.0), and port/switch/tools/pgo_merge.py from its
+tools/pgo_merge.py and tools/pgo_summary.py; the PGO/LTO method comes from nfsmw-nx (StevensND,
+https://github.com/StevensND/nfsmw-nx, GPL-3.0). (full text: LICENSE)
 
 ==================== libnx (switchbrew, https://github.com/switchbrew/libnx): ISC ====================
 

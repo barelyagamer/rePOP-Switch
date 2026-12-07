@@ -9,6 +9,7 @@
 | APU and NV2A register files derived from xemu | LGPL-2.1-or-later | https://github.com/xemu-project/xemu |
 | Switch host approach and small pieces from street2-nx (xsaja) | GPL-3.0 | https://github.com/xsaja/street2-nx |
 | Performance ideas from brextreme-nx (xsaja); studied as a reference, no code used | (none used) | https://github.com/xsaja/brextreme-nx |
+| PGO collection and merge tools (pgo_switch.c, pgo_merge.py) and the LTO setup, adapted from renut_nx_ultimate_base (ChanseyIsTheBest; banjo_pgo.cpp from sa2-nx; method from nfsmw-nx by StevensND) | GPL-3.0 | https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base |
 | libnx, deko3d | ISC / zlib | https://github.com/switchbrew/libnx, https://github.com/devkitPro/deko3d |
 | uam (as vendored in street2-nx) | see LICENSES.txt | https://github.com/devkitPro/uam |
 | zlib (boot splash) | zlib | https://zlib.net |
