@@ -1,11 +1,60 @@
-# Never commit game files, saves, keys or builds (the NRO goes in Releases).
-*.nro
-*.elf
-game/
-saves/
+# Nothing from the game, nothing built
 *.xbe
+!/port/third_party/xboxrecomp/tools/conformance/test.xbe
 *.iso
 *.xiso
+/game/
+/saves/
 prod.keys
 title.keys
+*.nro
+*.nacp
+*.elf
+*.nso
 .DS_Store
+
+# The code lifted from the game's default.xbe (reSOT publishes it; regenerate or fetch it, see README)
+/source/*/gen/
+
+# The NRO icon is the game's cover art (a Ubisoft trademark): kept local
+/port/switch/icon.jpg
+
+# Profile data for PGO builds (made from play sessions): kept local
+/pgo/
+
+# reSOT's own ignores
+# The user's own game files.
+/Assets/
+# Analysis databases, Ghidra projects and notes that quote the binaries.
+/research/
+# Outputs.
+/bin/
+/build*/
+/logs/
+/xbox_kernel.log
+resot-options.ini
+# Android (port/android): Gradle and NDK outputs, the SDK location, APKs.
+/port/android/.gradle/
+/port/android/build/
+/port/android/app/build/
+/port/android/app/.cxx/
+/port/android/local.properties
+*.apk
+*.aab
+/port/third_party/xboxrecomp/tools/*/output/
+/port/third_party/xboxrecomp-demo/tools/*/output/
+/port/third_party/xboxrecomp-retail/tools/*/output/
+# Executables and debug databases, wherever they land.
+*.exe
+*.pdb
+# (but xboxrecomp's synthetic conformance image, built by its mkxbe.py)
+# Caches and IDE files.
+# Host shader caches can contain translated programs from the user's XBE.
+shadercache/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.user
+.vs/
+.idea/
+compile_commands.json

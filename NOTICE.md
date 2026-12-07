@@ -10,9 +10,14 @@
 | Switch host approach and small pieces from street2-nx (xsaja) | GPL-3.0 | https://github.com/xsaja/street2-nx |
 | Performance ideas from brextreme-nx (xsaja); studied as a reference, no code used | (none used) | https://github.com/xsaja/brextreme-nx |
 | libnx, deko3d | ISC / zlib | https://github.com/switchbrew/libnx, https://github.com/devkitPro/deko3d |
+| uam (as vendored in street2-nx) | see LICENSES.txt | https://github.com/devkitPro/uam |
+| zlib (boot splash) | zlib | https://zlib.net |
 | SPIRV-Cross | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Cross |
 | glslang | BSD-3-Clause and others | https://github.com/KhronosGroup/glslang |
 | SDL3 headers | zlib | https://github.com/libsdl-org/SDL |
+
+The Switch port's own code is licensed under the GNU General Public License version 3 (`LICENSE`);
+the full text of every licence above is in `LICENSES.txt`.
 
 The code lifted from the game by reSOT stays derived from the original game and is not covered by
 any of these licences.

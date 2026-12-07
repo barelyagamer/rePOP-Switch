@@ -1,0 +1,136 @@
+"""Route a lifted file's memory accesses through MMIO-aware accessors.
+
+    python mmio_rewrite.py <generated .c> <output .c> <recomp_funcs.h>
+
+The Switch build compiles a rewritten copy of the lifted DirectSound files
+(source/<target>/gen/xdk/dsound): every MEM8/16/32 and SMEM8/16/32 read
+becomes MMIO_R*/(signed) MMIO_R*, and every `MEMn(addr) = value;` becomes
+`MMIO_Wn(addr, value);` (port/switch/compat/mmio_switch.h). Those accessors
+send the Xbox's audio registers (APU 0xFE800000, AC'97 0xFEC00000) straight to
+the runtime's device models, and everything else to memory as before. That
+replaces the page-fault traps of the other hosts: Ryujinx cannot deliver
+those faults to the program at all, and on the console each one is a kernel
+exception round trip. The generated sources are not modified.
+
+The lifter's output only ever writes memory as a statement of its own
+(`MEMn(addr) = value;`); compound assignments, address-of and increments of a
+MEM*() are refused rather than guessed at.
+"""
+import re
+import sys
+
+ACCESS = re.compile(r'(?<![A-Za-z0-9_])(S?)MEM(8|16|32)\(')
+
+
+def matching_paren(s, i):
+    """Index of the ')' closing the '(' at s[i]."""
+    depth = 0
+    while i < len(s):
+        c = s[i]
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ValueError("unbalanced parentheses")
+
+
+def statement_end(s, i):
+    """Index of the ';' ending the expression starting at s[i] (depth 0)."""
+    depth = 0
+    while i < len(s):
+        c = s[i]
+        if c in '([':
+            depth += 1
+        elif c in ')]':
+            depth -= 1
+        elif c == ';' and depth == 0:
+            return i
+        i += 1
+    raise ValueError("no end of statement")
+
+
+def rewrite_code(s):
+    """Rewrite one stretch of code (no comments or strings inside)."""
+    out, i = [], 0
+    while True:
+        m = ACCESS.search(s, i)
+        if not m:
+            out.append(s[i:])
+            return ''.join(out)
+        out.append(s[i:m.start()])
+        signed, width = m.group(1), m.group(2)
+        open_at = m.end() - 1
+        close = matching_paren(s, open_at)
+        addr = rewrite_code(s[open_at + 1:close])
+        j = close + 1
+        k = j
+        while k < len(s) and s[k] in ' \t':
+            k += 1
+        if k < len(s) and s[k] == '=' and s[k + 1:k + 2] != '=':
+            # SMEMn(addr) = v stores the same bits as MEMn(addr) = v.
+            end = statement_end(s, k + 1)
+            value = rewrite_code(s[k + 1:end]).strip()
+            out.append('MMIO_W%s(%s, %s)' % (width, addr, value))
+            i = end                      # the ';' is copied by the next round
+            continue
+        if k < len(s) and (s[k:k + 2] in ('++', '--') or
+                           (s[k] in '+-*/%&|^<>' and s[k + 1:k + 2] == '=')):
+            raise ValueError("compound assignment to MEM%s at offset %d" % (width, k))
+        if signed:
+            out.append('((int%s_t)MMIO_R%s(%s))' % (width, width, addr))
+        else:
+            out.append('MMIO_R%s(%s)' % (width, addr))
+        i = j
+
+
+def rewrite(text):
+    """Leave comments, strings, character constants and preprocessor lines alone."""
+    out, code, i, n = [], [], 0, len(text)
+    def flush():
+        if code:
+            out.append(rewrite_code(''.join(code)))
+            code.clear()
+    while i < n:
+        if text.startswith('/*', i):
+            end = text.index('*/', i + 2) + 2
+            flush(); out.append(text[i:end]); i = end
+        elif text.startswith('//', i):
+            end = text.find('\n', i)
+            end = n if end < 0 else end
+            flush(); out.append(text[i:end]); i = end
+        elif text[i] in '"\'':
+            q, j = text[i], i + 1
+            while text[j] != q:
+                j += 2 if text[j] == '\\' else 1
+            flush(); out.append(text[i:j + 1]); i = j + 1
+        elif text[i] == '#' and (i == 0 or text[i - 1] == '\n'):
+            end = text.find('\n', i)
+            end = n if end < 0 else end
+            flush(); out.append(text[i:end]); i = end
+        else:
+            code.append(text[i]); i += 1
+    flush()
+    return ''.join(out)
+
+
+def main():
+    src, dst, funcs = sys.argv[1:4]
+    text = open(src, encoding='utf-8').read()
+    include = re.compile(r'#include "(?:\.\./)*recomp_funcs\.h"')
+    if not include.search(text):
+        raise SystemExit("%s: no recomp_funcs.h include" % src)
+    # The copy lives in the build tree: name the header by its full path, and
+    # bring in the accessors after it.
+    text = include.sub('#include "%s"\n#include "mmio_switch.h"' % funcs.replace('\\', '/'), text, count=1)
+    body = rewrite(text)
+    if ACCESS.search(re.sub(r'/\*.*?\*/', '', body, flags=re.S)):
+        raise SystemExit("%s: a MEM*() access was left unrewritten" % src)
+    open(dst, 'w', encoding='utf-8').write(
+        "/* Generated by port/switch/tools/mmio_rewrite.py from %s; do not edit. */\n" % src + body)
+
+
+if __name__ == '__main__':
+    main()

@@ -101,6 +101,29 @@ deleting the game.
 - Infinite health keeps your health bar full, but falls the game treats as fatal still end your life.
 - Some lighting may look different from the original in places.
 
+## Source code and building
+
+The full source of the Switch port is in this repository, on top of reSOT's source:
+`port/switch/` is the Switch host (deko3d renderer, input, audio, settings menu, boot splash),
+and the Switch changes to the shared runtime are marked `RE-SoT` in `port/third_party/xboxrecomp/`.
+[README-reSOT.md](README-reSOT.md) is reSOT's own README.
+
+Not in this repository: the game, and the C code reSOT lifts from the game's executable
+(`source/xbox-retail/gen/`). Take that folder from [reSOT](https://github.com/FulGerNet/rePOP)
+or regenerate it from your own `default.xbe` with reSOT's `tools/recomp.ps1`.
+
+To build `rePOP.nro` (macOS or Linux):
+
+1. Install [devkitPro](https://devkitpro.org/wiki/Getting_Started) with `switch-dev` and
+   `switch-zlib`, plus CMake, Ninja and ccache.
+2. Clone [street2-nx](https://github.com/xsaja/street2-nx) **beside** this repository as
+   `switch-reference` (the build uses its `third_party/`: SDL3 headers, SPIRV-Cross, glslang, uam).
+3. Put `source/xbox-retail/gen/` in place (above).
+4. Run `port/switch/build.sh`. The NRO is `build-switch/rePOP.nro`.
+
+The release build also uses profile data from play sessions (PGO, `-DRESOT_PGO=use`), which is
+not published; without it the build is the same code, a little slower.
+
 ## Credits and licences
 
 See [NOTICE.md](NOTICE.md) for the full list.
@@ -113,5 +136,11 @@ See [NOTICE.md](NOTICE.md) for the full list.
 - Performance ideas from [**brextreme-nx**](https://github.com/xsaja/brextreme-nx) by xsaja
   (studied as a reference; no code used).
 - **libnx** and **deko3d** (devkitPro), **SPIRV-Cross**, **glslang**, **SDL3** headers.
+- **zlib** (boot splash).
 - Prince of Persia: The Sands of Time is © Ubisoft. This project is not affiliated with or
   endorsed by Ubisoft or Nintendo.
+
+The Switch port's code is licensed under the GNU General Public License version 3
+([LICENSE](LICENSE)), as street2-nx's is. reSOT's own code stays under its MIT licence
+([LICENSE-reSOT.txt](LICENSE-reSOT.txt)). Every licence is in [LICENSES.txt](LICENSES.txt).
+This repository and its releases contain no game files.
