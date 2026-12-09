@@ -1111,6 +1111,9 @@ void xbox_Nv2aFenceRelease(uint32_t value)
     }
 }
 
+/* RE-SoT (2026-12-08): the pushbuffer ring's physical range as learned from PUT (the
+ * executor refuses to write visibility reports into it, nv2a_pb_exec.c GET_REPORT). */
+uint32_t g_nv2a_ring_lo, g_nv2a_ring_hi;
 static void fence_mirrors_tick(void)
 {
     /* RE-SoT: offset-zero GPU-time is released by decoded methods. The
@@ -1579,12 +1582,61 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             LONG issued = s_kick_issued;
             uint32_t put;
             MemoryBarrier();
+            {   /* RE-SoT test hook, RESOT_TEST_PUT_DELAY_US=N: sleep N us between the
+                 * count and PUT, widening the window described below on purpose. */
+                static int delay_us = -1;
+                if (delay_us < 0) {
+                    const char *e = getenv("RESOT_TEST_PUT_DELAY_US");
+                    delay_us = e ? atoi(e) : 0;
+                    if (delay_us < 0) delay_us = 0;
+                }
+                if (delay_us) {
+                    LONGLONG d0 = kick_now(), dt = (LONGLONG)delay_us * s_kick_freq / 1000000;
+                    while (kick_now() - d0 < dt) Sleep(0);
+                }
+            }
             put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             /* RE-SoT: ARM (Switch/Android) reorders loads: without this the
              * ring reads below could see words from before the title's PUT
              * update ("walk left physical memory", lost flips, 9 fps). */
             MemoryBarrier();
-            if (put != last_put || (now_ms - last_put_ms) > 2000) {
+            /* RE-SoT (2026-12-08, the remaining lost streams / vanishing scenery):
+             * with kick_step on, a PUT read here may already belong to a KickOff
+             * newer than one the count above missed. Sequence: `issued` read (n);
+             * the title finishes KickOff n (PUT A, record n) and, a few words
+             * later, KickOff n+1 (PUT B: the flip does exactly this, a KickOff,
+             * FLIP+COLOR, a KickOff); PUT read = B. This path scanned to B, and
+             * next tick kick_step took record n and scanned from B "forward" to
+             * A: round the whole ring, starting with the word after the frame's
+             * last token, which is still the previous lap's (3F800000 read as a
+             * JUMP, "unknown immediate token ... freed N ago"); then record n+1
+             * replayed A..B (the flip twice, its slot already freed). GET and
+             * last_put went backwards on the way. Now, while any KickOff is
+             * counted but not completed, this path leaves PUT to kick_step,
+             * whose records arrive in order. Read after PUT: the title counts a
+             * KickOff before it writes the next PUT, so a PUT seen here with the
+             * count still equal to `done` is at most one uncounted KickOff, whose
+             * record will name this same PUT (then skipped as already scanned). */
+            int held = 0;
+            static int order_fix = -1;   /* RESOT_KICK_ORDER=0: the old behaviour, for A/B tests */
+            if (order_fix < 0) order_fix = !getenv("RESOT_KICK_ORDER") || atoi(getenv("RESOT_KICK_ORDER")) != 0;
+            if (order_fix && kick_step() && last_put) {
+                static unsigned held_count;
+                MemoryBarrier();
+                LONG pending = s_kick_issued - s_kick_done;
+                /* Only what kick_step can complete (its loop takes at most KICK_STEPS);
+                 * otherwise the old path, which can never wait on itself. */
+                if (pending > 0 && pending <= (LONG)KICK_STEPS) {
+                    held = 1;
+                    if (put != last_put && held_count++ < 8)
+                        fprintf(stderr, "  [NV2A] PUT 0x%08X left to the KickOff records "
+                                "(%ld counted, %ld done)\n", put,
+                                (long)s_kick_issued, (long)s_kick_done);
+                }
+            }
+            if (held) {
+                /* kick_step completes them next tick, in order */
+            } else if (put != last_put || (now_ms - last_put_ms) > 2000) {
                 s_fence_tick_scanned = 1;   /* RE-SoT: see the commit below */
                 /* Survey the segment the title just submitted, once. */
                 {
@@ -1620,6 +1672,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     static uint32_t put_lo, put_hi;
                     if (!put_lo || put < put_lo) put_lo = put;
                     if (put > put_hi) put_hi = put;
+                    g_nv2a_ring_lo = put_lo & 0x0FFFFFFFu; g_nv2a_ring_hi = put_hi & 0x0FFFFFFFu;
                     if (!last_put && put) {
                         /* RE-SoT: the first submission. There is no previous
                          * PUT to start from, and skipping it dropped the whole
@@ -1634,6 +1687,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         if (!base)
                             base = put_va & ~0xFFFu;
                         put_lo = base & 0x0FFFFFFFu;
+                        g_nv2a_ring_lo = put_lo;
                         fprintf(stderr, "  [NV2A] first submission: ring base 0x%08X, PUT 0x%08X\n",
                                 base, put_va);
                         nv2a_pb_scan(base, put_va);
@@ -3891,12 +3945,55 @@ uint32_t xbox_ContiguousBlockStart(uint32_t addr)
     return best;
 }
 
-uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
+/* RE-SoT (2026-12-08, the vanishing scenery players reported): the real kernel honours
+ * MmAllocateContiguousMemoryEx's HighestAcceptableAddress; this arena ignored it. D3D
+ * asks for its visibility-report pages below 16 MB (XPhysicalAlloc 0xA1800000 ->
+ * highest 0x00FFFFFF) because GET_REPORT carries a 24-bit offset (0x0036AF40:
+ * (slot & 0x0EFFFFFF) | 0x01000000). A page handed out above 16 MB lost bit 24 on the
+ * way, and the executor wrote the 16-byte reports 16 MB lower -- in one player's
+ * session at 0x800E1000, inside the pushbuffer ring: commands the executor had not
+ * read yet became 0,0,0,<stamp> ("[PB] lost stream", parts of the scene vanished).
+ * Now a limited request is served below its limit: a freed block, the bump pointer
+ * while it is still below, or a small reserve kept free just under 16 MB (the bump
+ * pointer skips it). Unlimited requests are placed exactly as before until the bump
+ * pointer reaches the reserve. */
+#define CONTIG_LOW_RESERVE_END   (XBOX_CONTIG_BASE + 0x01000000u)
+#define CONTIG_LOW_RESERVE_START (CONTIG_LOW_RESERVE_END - 0x00040000u)   /* 256 KB */
+static uint32_t g_contig_low_next = CONTIG_LOW_RESERVE_START;
+#define CONTIG_BUMP_ONLY 1u   /* contig_alloc limit: skip freed gaps (test only) */
+
+/* Bump placement for an unlimited request: never inside the reserve. */
+static uint32_t contig_bump_place(uint32_t size, uint32_t alignment)
+{
+    uint32_t r = (g_contig_next + alignment - 1) & ~(alignment - 1);
+    if ((uint64_t)r + size > CONTIG_LOW_RESERVE_START && r < CONTIG_LOW_RESERVE_END)
+        r = (CONTIG_LOW_RESERVE_END + alignment - 1) & ~(alignment - 1);
+    return r;
+}
+
+/* Move the bump pointer to `to`; with reclaim the space skipped (outside the reserve)
+ * becomes a free block, as the alignment gap always did. */
+static void contig_bump_skip(uint32_t to, int reclaim)
+{
+    if (to <= g_contig_next) return;
+    if (reclaim) {
+        uint32_t gap_end = to;
+        if (g_contig_next < CONTIG_LOW_RESERVE_START && to > CONTIG_LOW_RESERVE_START)
+            gap_end = CONTIG_LOW_RESERVE_START;          /* the reserve is never free */
+        if (g_contig_next < gap_end)
+            contig_insert(g_contig_block_count, g_contig_next, gap_end - g_contig_next, 1);
+    }
+    g_contig_next = to;
+}
+
+/* limit: exclusive end address (Xbox VA) the block must stay below; 0 = none. */
+static uint32_t contig_alloc(uint32_t size, uint32_t alignment, uint32_t limit, int *honoured)
 {
     uint32_t result = 0;
     int reclaim = xbox_HeapReclaimEnabled();
     int i;
 
+    if (honoured) *honoured = 1;
     if (alignment < 4096) alignment = 4096;
     if (reclaim) {
         AcquireSRWLockExclusive(&g_contig_lock);
@@ -3904,13 +4001,15 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
         if (size == 0) size = 4096;
 
         /* A freed block first: carve the aligned piece, keep what is left free. */
-        for (i = 0; i < g_contig_block_count; i++) {
+        for (i = 0; limit != CONTIG_BUMP_ONLY && i < g_contig_block_count; i++) {
             uint32_t a, end, front, back;
             if (!g_contig_blocks[i].free || g_contig_blocks[i].size < size)
                 continue;
             a = (g_contig_blocks[i].addr + alignment - 1) & ~(alignment - 1);
             end = g_contig_blocks[i].addr + g_contig_blocks[i].size;
             if ((uint64_t)a + size > end)
+                continue;
+            if (limit && (uint64_t)a + size > limit)
                 continue;
             front = a - g_contig_blocks[i].addr;
             back = end - (a + size);
@@ -3924,8 +4023,29 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
         }
     }
 
+    if (!result && limit && limit != CONTIG_BUMP_ONLY) {
+        uint32_t r = (g_contig_next + alignment - 1) & ~(alignment - 1);
+        if ((uint64_t)r + size <= limit && (uint64_t)r + size <= CONTIG_LOW_RESERVE_START) {
+            /* the bump pointer is still below: as an ordinary allocation */
+        } else if (limit >= CONTIG_LOW_RESERVE_START) {
+            uint32_t a = (g_contig_low_next + alignment - 1) & ~(alignment - 1);
+            if ((uint64_t)a + size <= CONTIG_LOW_RESERVE_END && (uint64_t)a + size <= limit) {
+                /* the reserve: keep the bump pointer past it, so every address
+                 * below the high-water mark stays one this arena handed out */
+                contig_bump_skip(CONTIG_LOW_RESERVE_END, reclaim);
+                g_contig_low_next = a + size;
+                if (reclaim)
+                    contig_insert(g_contig_block_count, a, size, 0);
+                result = a;
+            }
+        }
+        if (!result && !((uint64_t)r + size <= limit && (uint64_t)r + size <= CONTIG_LOW_RESERVE_START)) {
+            if (honoured) *honoured = 0;               /* placed as before (logged by the caller) */
+        }
+    }
+
     if (!result) {
-        result = (g_contig_next + alignment - 1) & ~(alignment - 1);
+        result = contig_bump_place(size, alignment);
 
         /* Leave the top of the window for GPU instance memory. */
         if ((uint64_t)result + size >
@@ -3939,12 +4059,9 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
                 ReleaseSRWLockExclusive(&g_contig_lock);
             return 0;
         }
-        if (reclaim) {
-            if (result > g_contig_next)    /* the alignment gap stays usable */
-                contig_insert(g_contig_block_count, g_contig_next,
-                              result - g_contig_next, 1);
+        contig_bump_skip(result, reclaim);   /* the alignment gap stays usable */
+        if (reclaim)
             contig_insert(g_contig_block_count, result, size, 0);
-        }
         g_contig_next = result + size;
         /* RE-SoT: remember where bump allocations start (see
          * xbox_ContiguousBlockStart). */
@@ -3966,6 +4083,25 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
     }
     memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
     return result;
+}
+
+uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
+{
+    return contig_alloc(size, alignment, 0, NULL);
+}
+
+/* RE-SoT: a block that must end at or below `limit` (exclusive Xbox VA). *honoured is
+ * 0 when that was impossible and the block was placed as an unlimited one. */
+uint32_t xbox_ContiguousAllocBelow(uint32_t size, uint32_t alignment, uint32_t limit, int *honoured)
+{
+    return contig_alloc(size, alignment, limit, honoured);
+}
+
+/* RE-SoT (test only, RESOT_TEST_CONTIG_IGNORE_LIMIT): a block from the top of the
+ * arena, never from a freed gap. */
+uint32_t xbox_ContiguousAllocFromTop(uint32_t size, uint32_t alignment)
+{
+    return contig_alloc(size, alignment, CONTIG_BUMP_ONLY, NULL);
 }
 
 /* Give a block back (RECOMP_HEAP_RECLAIM only). Returns 0 when the address is

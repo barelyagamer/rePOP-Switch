@@ -844,6 +844,44 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
     }
 
     if (align < 4096) align = 4096;
+    /* RE-SoT (2026-12-08): honour HighestAcceptableAddress as the real kernel does
+     * (see xbox_ContiguousAllocBelow). D3D's visibility-report pages ask for below
+     * 16 MB; placed above, their 24-bit GET_REPORT offsets wrapped into the ring.
+     * RESOT_TEST_CONTIG_IGNORE_LIMIT=1 (test only): the old behaviour, with limited
+     * blocks pushed above 16 MB on purpose, to reproduce that. */
+    if (high < XBOX_CONTIG_SIZE - 1u) {
+        extern uint32_t xbox_ContiguousAllocBelow(uint32_t, uint32_t, uint32_t, int *);
+        static int test_ignore = -1;
+        static unsigned told;
+        int honoured = 1;
+        if (test_ignore < 0) {
+            const char *e = getenv("RESOT_TEST_CONTIG_IGNORE_LIMIT");
+            test_ignore = e && atoi(e) != 0;
+        }
+        if (test_ignore) {
+            /* push the arena past 16 MB + 0x80000 with filler blocks from its top, so
+             * this block's low 24 bits land 0x80000 into the ring, as in the player's
+             * session (freed gaps are not used: they are lower) */
+            extern uint32_t xbox_ContiguousAllocFromTop(uint32_t, uint32_t);
+            uint32_t used = xbox_ContiguousAllocatedBytes();
+            if (used < 0x00FC0000u) {            /* up to the low reserve ... */
+                (void)xbox_ContiguousAllocFromTop(0x00FC0000u - used, 4096);
+                used = xbox_ContiguousAllocatedBytes();
+            }
+            if (used < 0x01000000u) {            /* ... past it (it is skipped) ... */
+                (void)xbox_ContiguousAllocFromTop(0x00080000u, 4096);
+            } else if (used < 0x01080000u) {     /* ... or up to 16 MB + 0x80000 */
+                (void)xbox_ContiguousAllocFromTop(0x01080000u - used, 4096);
+            }
+            xbox_va = xbox_ContiguousAllocFromTop(size, align);
+            honoured = 0;
+        } else {
+            xbox_va = xbox_ContiguousAllocBelow(size, align, XBOX_PHYSICAL_MIRROR_BASE + high + 1u, &honoured);
+        }
+        if (told++ < 16 || !honoured)
+            fprintf(stderr, "  [CONTIG] below 0x%08X: %u bytes -> 0x%08X%s\n", high, size, xbox_va,
+                    honoured ? "" : (test_ignore ? " (TEST: limit ignored)" : " (limit NOT honoured)"));
+    } else
     xbox_va = xbox_ContiguousAlloc(size, align);
 
     if (KERNEL_LOG_ON_HALF()) {
@@ -1659,6 +1697,7 @@ void xbox_GuestSetEvent(uint32_t guest_va)
 /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
 extern uint32_t xbox_Nv2aNotifyEventVa(void);
 extern int xbox_Nv2aCaughtUp(void);
+extern int xbox_Nv2aExecutorIdle(void);
 static void bridge_KeWaitForSingleObject(void)
 {
     uint32_t object = STACK_ARG(0);
@@ -1674,19 +1713,55 @@ static void bridge_KeWaitForSingleObject(void)
         int type;
         HANDLE ge = ke_guest_event(object, &type);
         if (ge && object == xbox_Nv2aNotifyEventVa()) {
-            /* RE-SoT: D3D's BlockOnFence event (xbox_Nv2aCaughtUp): set by
-             * the executor's NO_OPERATION 5, or treated as set once the
-             * executor has consumed everything, which the GPU interrupt
-             * would also mean. The title's own timeout is NULL here. */
-            static int caught;
-            for (;;) {
-                if (BRIDGE_MEM32(object + 4) || WaitForSingleObject(ge, 2) == WAIT_OBJECT_0)
-                    break;
-                if (xbox_Nv2aCaughtUp()) {
-                    if (caught++ < 8)
-                        fprintf(stderr, "  [KERNEL] D3D notify event 0x%08X: executor caught up, released\n", object);
-                    break;
+            /* RE-SoT: D3D's BlockOnFence event: set by the executor's
+             * NO_OPERATION 5, or treated as set once the executor has consumed
+             * everything submitted, which the GPU interrupt would also mean.
+             * The title's own timeout is NULL here.
+             *
+             * RE-SoT (2026-12-09, the vanishing scenery / Prince): the guest
+             * SignalState is the only truth. D3D clears it (0x003701E4 writes 0
+             * to +4) before it patches NO_OPERATION 5 and waits, and after the
+             * wait it reuses the ring up to that fence WITHOUT checking the fence
+             * again. This is a notification event, so its host twin is
+             * manual-reset, and nothing ever reset it: after the first set every
+             * later wait returned at once (no "caught up" release in any log).
+             * Whenever the executor was 8 KB or more behind the fence, D3D wrote
+             * the next lap over commands not yet read: "walk left physical
+             * memory" on float payloads, lost streams, walls and the Prince
+             * missing, multi-second stalls. Now: released by the guest state
+             * (the executor's NO_OPERATION 5) or by an idle executor (everything
+             * submitted read, so the ring below PUT is free, as the fence would
+             * say); a 3 s safety release is logged and never expected. */
+            static unsigned waits, blocked, timeouts;
+            static double total_ms, max_ms;
+            const char *why = "already set";
+            LARGE_INTEGER w0, w1, wf;
+            QueryPerformanceCounter(&w0);
+            if (!BRIDGE_MEM32(object + 4)) {
+                ResetEvent(ge);                       /* a stale host signal is not the truth */
+                for (;;) {
+                    if (BRIDGE_MEM32(object + 4)) { why = "NO_OPERATION 5"; break; }
+                    if (xbox_Nv2aExecutorIdle()) { why = "executor idle"; break; }
+                    WaitForSingleObject(ge, 1);       /* a wake-up only; the state decides */
+                    QueryPerformanceCounter(&w1); QueryPerformanceFrequency(&wf);
+                    if ((w1.QuadPart - w0.QuadPart) * 1000 / wf.QuadPart > 3000) {
+                        why = "TIMEOUT (3 s safety release)";
+                        timeouts++;
+                        break;
+                    }
                 }
+                blocked++;
+            }
+            QueryPerformanceCounter(&w1); QueryPerformanceFrequency(&wf);
+            {
+                double ms = (double)(w1.QuadPart - w0.QuadPart) * 1000.0 / (double)wf.QuadPart;
+                total_ms += ms;
+                if (ms > max_ms) max_ms = ms;
+                waits++;
+                if (waits <= 8 || !(waits & 1023u) || why[0] == 'T')
+                    fprintf(stderr, "  [KERNEL] D3D fence wait #%u: %.2f ms, released by %s "
+                            "(%u blocked, %u timeouts, %.0f ms in all, longest %.1f ms)\n",
+                            waits, ms, why, blocked, timeouts, total_ms, max_ms);
             }
             BRIDGE_MEM32(object + 4) = 1;
             SetEvent(ge);

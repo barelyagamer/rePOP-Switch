@@ -3592,6 +3592,27 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             s_gpu.reports--;
             break;
         }
+        /* RE-SoT (2026-12-08): never into the pushbuffer ring. A report page above
+         * 16 MB loses bit 24 in this 24-bit offset and lands 16 MB lower; in one
+         * player's session that was inside the ring, and the 16 bytes overwrote
+         * commands not yet read (parts of the scene vanished). The allocator now
+         * keeps those pages below 16 MB (xbox_ContiguousAllocBelow); this is the
+         * net under it. */
+        {
+            extern uint32_t g_nv2a_ring_lo, g_nv2a_ring_hi;
+            uint32_t phys = at - XBOX_CONTIG_BASE;
+            static int guard = -1;   /* RESOT_TEST_NO_RING_GUARD=1: off, for A/B tests */
+            if (guard < 0) guard = !getenv("RESOT_TEST_NO_RING_GUARD");
+            if (guard && g_nv2a_ring_hi && at >= XBOX_CONTIG_BASE
+                    && phys + 16u > g_nv2a_ring_lo && phys < g_nv2a_ring_hi + 0x10000u) {
+                static unsigned told;
+                if (told++ < 8)
+                    fprintf(stderr, "  [GPU] GET_REPORT %08X -> %08X is inside the pushbuffer ring "
+                            "(%08X..%08X): dropped\n", param, at, g_nv2a_ring_lo, g_nv2a_ring_hi);
+                s_gpu.reports--;
+                break;
+            }
+        }
         /* RE-SoT: preserve the guest's pending marker until the D3D11 query
          * completes; unlike software, host GPU draws execute asynchronously. */
         if (hw_active()) { hw_visibility_method(method, at, stamp); break; }

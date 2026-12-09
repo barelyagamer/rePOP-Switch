@@ -220,10 +220,10 @@ static uint32_t s_pb_lost_segments, s_pb_force_at;
 
 void nv2a_pb_dump_recent(const char *why)
 {
-    static int done;
+    static int done;   /* RE-SoT (2026-12-08): the first 4 losses, was the first only */
     s_pb_lost = 1;
-    if (done) return;
-    done = 1;
+    if (done >= 4) return;
+    done++;
     fprintf(stderr, "[PB] stream lost (%s). Segments, oldest first:\n", why);
     for (uint32_t i = 0; i < 16; i++) {
         uint32_t at = (s_recent_segment + i) & 15u;

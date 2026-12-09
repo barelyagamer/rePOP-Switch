@@ -101,6 +101,18 @@ deleting the game.
 - Infinite health keeps your health bar full, but falls the game treats as fatal still end your life.
 - Some lighting may look different from the original in places.
 
+## Changes
+
+**v1.1**
+- Fixed scenery and the Prince vanishing for a moment in busy areas (for example the tower and
+  statue rooms after the hourglass), often with the game slowing to a crawl for a few seconds.
+  The game was reusing graphics memory before the Switch had finished drawing from it.
+- Fixed glowing light halos breaking the picture on some playthroughs (their results were written
+  over drawing commands).
+- Fixed a rare timing mix-up that could skip a batch of drawing commands.
+
+**v1.0**: first release.
+
 ## Source code and building
 
 The full source of the Switch port is in this repository, on top of reSOT's source:
