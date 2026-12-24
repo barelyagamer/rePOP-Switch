@@ -685,6 +685,14 @@ static void throttle(MCPXAPUState *d)
     while (!d->pause_requested) {
         now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
         int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
+        if (remaining_ms > 1000) {
+            /* RE-SoT (2026-12-23, from reWW clock33): never more than a few blocks
+             * ahead, so the clock jumped back: start the pacing again from here
+             * instead of waiting for the old time. */
+            fprintf(stderr, "[APU] the clock went back %lld ms: pacing restarted\n", (long long)remaining_ms);
+            d->next_frame_time_us = now_us;
+            break;
+        }
         if (remaining_ms > 0) {
             qemu_cond_timedwait(&d->cond, &d->lock, (int)remaining_ms);
         } else {

@@ -901,7 +901,7 @@ uint64_t Hash(const void* data, size_t bytes, uint64_t h = 14695981039346656037u
     return h;
 }
 
-std::vector<uint8_t> Dksh(const std::string& glsl, bool vertex) {
+std::vector<uint8_t> Dksh(const std::string& glsl, bool vertex, bool keep_file = true) {
     char path[128];
     const int banjo = g_resot_uam_banjo;
     if (banjo >= 0)
@@ -935,7 +935,8 @@ std::vector<uint8_t> Dksh(const std::string& glsl, bool vertex) {
         }
         out = std::move(r.dksh);
     }
-    if (FILE* f = std::fopen(path, "wb")) {
+    // RE-SoT (2026-12-23, from reWW): a prepared program goes into shaders.pack instead of a file of its own.
+    if (FILE* f = keep_file ? std::fopen(path, "wb") : nullptr) {
         std::fwrite(out.data(), 1, out.size(), f);
         std::fclose(f);
     }
@@ -1359,6 +1360,7 @@ static void SrcCachePath(char* path, size_t cap, uint64_t key, bool vertex) {
 static std::mutex s_src_mem_lock;
 static std::map<std::pair<uint64_t, bool>, std::vector<uint8_t>> s_src_mem;
 static std::atomic<int> s_src_mem_state{0};   // 0 not started, 1 loading, 2 complete
+static unsigned PackLoad(size_t& bytes);
 static void* SrcPreloadMain(void*) {
     s32 prio = 0x3B;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -1368,6 +1370,7 @@ static void* SrcPreloadMain(void*) {
     size_t bytes = 0;
     u64 t0 = armGetSystemTick();
     bool ok = false;
+    const unsigned packed = PackLoad(bytes);   // RE-SoT (2026-12-23): shaders.pack first, files win
     if (DIR* d = opendir("shadercache")) {
         ok = true;
         while (struct dirent* e = readdir(d)) {
@@ -1388,13 +1391,13 @@ static void* SrcPreloadMain(void*) {
             bytes += data.size();
             files++;
             std::lock_guard<std::mutex> hold(s_src_mem_lock);
-            s_src_mem.emplace(std::make_pair((uint64_t)key, kind == 'v'), std::move(data));
+            s_src_mem[std::make_pair((uint64_t)key, kind == 'v')] = std::move(data);
         }
         closedir(d);
     }
     // Complete only if the whole directory was read: then a key it lacks is a miss.
     s_src_mem_state.store(ok ? 2 : 0);
-    std::fprintf(stderr, "[SHC] shader source cache in memory: %u files, %zu KB, %.0f ms%s\n", files, bytes >> 10,
+    std::fprintf(stderr, "[SHC] shader source cache in memory: %u packed, %u files, %zu KB, %.0f ms%s\n", packed, files, bytes >> 10,
                  armTicksToNs(armGetSystemTick() - t0) / 1e6, ok ? "" : " (no directory: files are read as before)");
     return nullptr;
 }
@@ -1419,6 +1422,206 @@ static SDL_GPUShader* SrcShaderFromBytes(const uint8_t* p, size_t size, bool ver
     std::vector<uint8_t> dksh(p + sizeof h, p + sizeof h + h.dksh_size);
     return MakeShader(dksh, vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT, h.cube_slots,
                       h.flat_slots);
+}
+// RE-SoT (2026-12-23, ported from reWW): first-run shader preparation
+// (prepare_switch.c). Blocks until the source-cache index is in memory, so a key
+// it lacks is a real miss.
+extern "C" void resot_dk_src_cache_wait(void) {
+    SrcPreloadStart();
+    while (s_src_mem_state.load() == 1) svcSleepThread(2000000ll);
+}
+// shadercache/shaders.pack holds every prepared program in one file: reading
+// hundreds back as single files took ~3 ms each at every boot. "RSPACK1" + NUL,
+// then records of {key, vertex, size, checksum, 0} and the bytes of a src1-*.bin.
+// Records are only appended; a record cut off by a crash or a power-off ends the
+// file there and is written over by the next one. The same key again: the later
+// record wins. Programs compiled while playing still go to src1-*.bin files.
+struct PackRecord { uint64_t key; uint32_t vertex, size, sum, zero; };
+static_assert(sizeof(PackRecord) == 24);
+static const char kPackPath[] = "shadercache/shaders.pack";
+static const char kPackMagic[8] = {'R', 'S', 'P', 'A', 'C', 'K', '1', 0};
+static std::mutex s_pack_lock;
+static FILE* s_pack;             // open only while programs are being prepared
+static long s_pack_end = 0;      // length of the valid part
+static unsigned s_pack_unsaved = 0;
+static uint32_t PackSum(const uint8_t* p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+static unsigned PackLoad(size_t& bytes) {
+    std::lock_guard<std::mutex> hold(s_pack_lock);
+    s_pack_end = 0;
+    FILE* f = std::fopen(kPackPath, "rb");
+    if (!f) return 0;
+    std::fseek(f, 0, SEEK_END);
+    long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> all(n > 0 ? size_t(n) : 0);
+    if (!all.empty()) {
+        std::setvbuf(f, nullptr, _IONBF, 0);
+        if (std::fread(all.data(), 1, all.size(), f) != all.size()) all.clear();
+    }
+    std::fclose(f);
+    if (all.size() < 8 || std::memcmp(all.data(), kPackMagic, 8)) return 0;
+    size_t at = 8;
+    unsigned count = 0;
+    while (at + sizeof(PackRecord) <= all.size()) {
+        PackRecord r;
+        std::memcpy(&r, all.data() + at, sizeof r);
+        const uint8_t* p = all.data() + at + sizeof r;
+        if (r.vertex > 1 || r.zero || r.size < sizeof(SrcCacheHeader) || r.size > (16u << 20) ||
+            r.size > all.size() - at - sizeof r || PackSum(p, r.size) != r.sum)
+            break;
+        {
+            std::lock_guard<std::mutex> mem(s_src_mem_lock);
+            s_src_mem[std::make_pair(r.key, r.vertex != 0)] = std::vector<uint8_t>(p, p + r.size);
+        }
+        at += sizeof r + r.size;
+        bytes += r.size;
+        count++;
+    }
+    s_pack_end = long(at);
+    if (at != all.size())
+        std::fprintf(stderr, "[SHC] shaders.pack: %zu bytes after the last good record are ignored\n", all.size() - at);
+    return count;
+}
+static void PackClose() {   // s_pack_lock held
+    if (s_pack) { std::fclose(s_pack); s_pack = nullptr; }
+    s_pack_unsaved = 0;
+}
+static bool PackStore(uint64_t key, bool vertex, std::vector<uint8_t>&& data) {
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> hold(s_pack_lock);
+        if (!s_pack) {
+            s_pack = s_pack_end >= 8 ? std::fopen(kPackPath, "r+b") : std::fopen(kPackPath, "wb");
+            if (s_pack && s_pack_end < 8) {
+                if (std::fwrite(kPackMagic, 1, 8, s_pack) == 8) s_pack_end = 8;
+                else PackClose();
+            }
+            if (s_pack) std::fseek(s_pack, s_pack_end, SEEK_SET);
+        }
+        if (s_pack) {
+            PackRecord r{key, vertex ? 1u : 0u, uint32_t(data.size()), PackSum(data.data(), data.size()), 0};
+            ok = std::fwrite(&r, sizeof r, 1, s_pack) == 1 &&
+                 std::fwrite(data.data(), 1, data.size(), s_pack) == data.size();
+            if (ok) {
+                s_pack_end += long(sizeof r + data.size());
+                if (++s_pack_unsaved >= 24) PackClose();   // the SD card keeps what is closed
+            } else {
+                PackClose();   // the next one is written over the half record
+            }
+        }
+    }
+    std::lock_guard<std::mutex> mem(s_src_mem_lock);
+    s_src_mem[std::make_pair(key, vertex)] = std::move(data);
+    return ok;
+}
+// Preparation at boot (prepare_switch.c; no device needed). The caller's thread
+// makes GLSL of the SPIR-V, a second one turns that into DKSH with uam (the slower
+// half) and stores it.
+struct PrepJob { uint64_t key; bool vertex; int banjo; uint32_t cube_slots, flat_slots; std::string glsl; };
+static std::mutex s_prep_lock;
+static std::condition_variable s_prep_cond;
+static std::deque<PrepJob> s_prep_jobs;
+static bool s_prep_end = false;
+static std::atomic<unsigned> s_prep_done{0}, s_prep_failed{0};
+static std::atomic<uint64_t> s_prep_uam_ns{0};
+static pthread_t s_prep_thread;
+static bool s_prep_running = false;
+static bool PrepCompile(PrepJob& j) {
+    const u64 t0 = armGetSystemTick();
+    g_resot_uam_banjo = j.banjo;
+    std::vector<uint8_t> dksh = Dksh(j.glsl, j.vertex, false);
+    g_resot_uam_banjo = -1;
+    s_prep_uam_ns += armTicksToNs(armGetSystemTick() - t0);
+    if (dksh.size() <= sizeof(DkshHeader)) return false;
+    SrcCacheHeader h{kSrcCacheMagic, j.cube_slots, j.flat_slots, uint32_t(dksh.size())};
+    std::vector<uint8_t> data(sizeof h + dksh.size());
+    std::memcpy(data.data(), &h, sizeof h);
+    std::memcpy(data.data() + sizeof h, dksh.data(), dksh.size());
+    PackStore(j.key, j.vertex, std::move(data));
+    return true;
+}
+static void* PrepMain(void*) {
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x2);
+    for (;;) {
+        PrepJob j;
+        {
+            std::unique_lock<std::mutex> hold(s_prep_lock);
+            s_prep_cond.wait(hold, [] { return s_prep_end || !s_prep_jobs.empty(); });
+            if (s_prep_jobs.empty()) return nullptr;
+            j = std::move(s_prep_jobs.front());
+            s_prep_jobs.pop_front();
+        }
+        s_prep_cond.notify_all();
+        if (!PrepCompile(j)) s_prep_failed++;
+        s_prep_done++;
+    }
+}
+extern "C" void resot_dk_prep_begin(void) {
+    pthread_attr_t a;
+    s_prep_end = false;
+    s_prep_done = s_prep_failed = 0;
+    s_prep_uam_ns = 0;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 8u << 20);   // Mesa/uam recurse deeply
+    s_prep_running = pthread_create(&s_prep_thread, &a, PrepMain, nullptr) == 0;
+    pthread_attr_destroy(&a);
+}
+// Waits for what is queued (drop: forget it), saves the pack.
+extern "C" unsigned resot_dk_prep_end(int drop, unsigned* failed, double* uam_seconds) {
+    if (s_prep_running) {
+        {
+            std::lock_guard<std::mutex> hold(s_prep_lock);
+            if (drop) s_prep_jobs.clear();
+            s_prep_end = true;
+        }
+        s_prep_cond.notify_all();
+        pthread_join(s_prep_thread, nullptr);
+        s_prep_running = false;
+    }
+    {
+        std::lock_guard<std::mutex> hold(s_pack_lock);
+        PackClose();
+    }
+    if (failed) *failed = s_prep_failed.load();
+    if (uam_seconds) *uam_seconds = double(s_prep_uam_ns.load()) / 1e9;
+    return s_prep_done.load() - s_prep_failed.load();
+}
+extern "C" unsigned resot_dk_prep_count(void) { return s_prep_done.load(); }
+static int PrepQueue(PrepJob&& j) {
+    if (!s_prep_running) {
+        const bool ok = PrepCompile(j);
+        s_prep_done++;
+        if (!ok) s_prep_failed++;
+        return ok;
+    }
+    {
+        std::unique_lock<std::mutex> hold(s_prep_lock);
+        s_prep_cond.wait(hold, [] { return s_prep_jobs.size() < 6; });
+        s_prep_jobs.push_back(std::move(j));
+    }
+    s_prep_cond.notify_all();
+    return 1;
+}
+// 1 queued (or compiled here when there is no second thread), 0 failed.
+extern "C" int resot_dk_prep_spirv(const uint32_t* code, size_t bytes, int vertex, uint64_t key, int banjo) {
+    std::string error;
+    PrepJob j{key, vertex != 0, banjo, 0, 0, {}};
+    if (!code || bytes < 20 || bytes % 4 || !key) return 0;
+    j.glsl = ToGlsl(code, bytes / 4, vertex != 0, error, &j.cube_slots, &j.flat_slots);
+    if (j.glsl.empty()) return 0;
+    return PrepQueue(std::move(j));
+}
+// Is key in the source cache? 1 yes, 0 no (the index is complete), -1 not known
+// yet (the preload has not finished). Never touches the SD card.
+extern "C" int resot_dk_src_cache_known(uint64_t key, int vertex) {
+    SrcPreloadStart();
+    if (s_src_mem_state.load() != 2) return -1;
+    std::lock_guard<std::mutex> hold(s_src_mem_lock);
+    return s_src_mem.count(std::make_pair(key, vertex != 0)) ? 1 : 0;
 }
 extern "C" SDL_GPUShader* resot_dk_shader_from_src_cache(uint64_t key, int vertex) {
     const u64 t0 = armGetSystemTick();

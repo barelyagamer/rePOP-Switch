@@ -689,6 +689,33 @@ static uint64_t ng_src_hash(uint64_t h,const void *data,size_t bytes)
     return h|1u;   /* never 0: 0 means no key */
 }
 #endif
+#if defined(__SWITCH__)
+/* RE-SoT (2026-12-23, ported from reWW): first-run shader preparation
+ * (port/switch/src/prepare_switch.c). Every program compiled from scratch while
+ * playing is appended to this console's own list, so that a later boot (after an
+ * update, say) prepares it before the game starts:
+ * - shadercache/vertex.txt: "v1", then the packed words of a vertex program;
+ * - shadercache/combiners.txt: "c1", then a specialized combiner's key (numbers:
+ *   register-combiner settings; the program comes from our own template). */
+void nv2a_ng_log_vertex(const uint32_t *words,uint32_t count)
+{
+    FILE *f=fopen("shadercache/vertex.txt","a");
+    if(!f) return;
+    fputs("v1",f);
+    for(uint32_t i=0;i<count*4;i++) fprintf(f," %x",(unsigned)words[i]);
+    fputc('\n',f);
+    fclose(f);
+}
+static void ng_log_combiner(const uint32_t key[RESOT_PS_KEY_WORDS])
+{
+    FILE *f=fopen("shadercache/combiners.txt","a");
+    if(!f) return;
+    fputs("c1",f);
+    for(int i=0;i<RESOT_PS_KEY_WORDS;i++) fprintf(f," %08x",(unsigned)key[i]);
+    fputc('\n',f);
+    fclose(f);
+}
+#endif
 /* RE-SoT: called on the existing pipeline workers, not on every draw.
  * Compilation failure keeps a reference shader; the entry is not retried. */
 static SDL_GPUShader *ng_vertex_compile(NgTranslatedVertex *entry)
@@ -713,6 +740,7 @@ static SDL_GPUShader *ng_vertex_compile(NgTranslatedVertex *entry)
           uint32_t *code=entry->shader?NULL:resot_compile_vertex(entry->source,&bytes);
           if(code) {
 #if defined(__SWITCH__)
+              nv2a_ng_log_vertex(entry->words,entry->count); /* RE-SoT (2026-12-23): for the next boot's preparation */
               extern __thread int g_resot_uam_banjo; /* sdl_gpu_deko3d.cpp: skin-noopt */
               if(entry->variant==4) g_resot_uam_banjo=0;
 #endif
@@ -770,6 +798,9 @@ static SDL_GPUShader *ng_fragment_compile(NgTranslatedFragment *entry)
             }
             if(!entry->shader) entry->shader=ng_shader(NULL,0,(const unsigned char*)code,bytes,"ps_main",0,8,1);
             free(code);
+#if defined(__SWITCH__)
+            if(entry->shader) ng_log_combiner(entry->key); /* RE-SoT (2026-12-23): for the next boot's preparation */
+#endif
         }
 #if defined(__SWITCH__)
         g_resot_src_key=0;
@@ -780,6 +811,109 @@ static SDL_GPUShader *ng_fragment_compile(NgTranslatedFragment *entry)
     SDL_GPUShader *shader=entry->shader;
     SDL_UnlockMutex(entry->lock); return shader;
 }
+
+#if defined(__SWITCH__)
+/* RE-SoT (2026-12-23, ported from reWW): the preparation's side of the
+ * renderer. The keys are the ones ng_fragment_compile / ng_vertex_compile look
+ * up (unchanged, so programs a player already has stay valid). Called by the
+ * preparation threads before the game starts. */
+extern int resot_dk_src_cache_known(uint64_t key,int vertex);
+extern int resot_dk_prep_spirv(const uint32_t *code,size_t bytes,int vertex,uint64_t key,int banjo);
+static uint64_t ng_combiner_src_key(const uint32_t key[RESOT_PS_KEY_WORDS],const unsigned char **source,size_t *bytes)
+{
+    uint64_t k=ng_src_hash(0,key,RESOT_PS_KEY_WORDS*sizeof(uint32_t));
+    *source=ng_ps_specialized_source(key[32]&255,bytes);
+    return *source?ng_src_hash(k,*source,*bytes):k;
+}
+void nv2a_ng_combiner_canonical(uint32_t key[RESOT_PS_KEY_WORDS]) { resot_ps_canonical(key); }
+/* 1 when the combiner's compiled program is already in the source cache. */
+int nv2a_ng_combiner_cached(const uint32_t key[RESOT_PS_KEY_WORDS])
+{
+    const unsigned char *source; size_t bytes=0;
+    return resot_dk_src_cache_known(ng_combiner_src_key(key,&source,&bytes),0)==1;
+}
+/* Hands one combiner to the source cache's compiler thread (sdl_gpu_deko3d.cpp)
+ * as ng_fragment_compile would build it. 1 queued, 0 failed. */
+int nv2a_ng_prepare_combiner(const uint32_t key[RESOT_PS_KEY_WORDS])
+{
+    const unsigned char *source; size_t bytes=0, optimized_bytes=0;
+    uint64_t k=ng_combiner_src_key(key,&source,&bytes);
+    uint32_t *code, *optimized;
+    int ok=0;
+    if(!source) return 0;
+    code=resot_ps_specialize(source,bytes,key);
+    if(!code) return 0;
+    optimized=resot_optimize_fragment(code,bytes,&optimized_bytes);
+    if(optimized) { ok=resot_dk_prep_spirv(optimized,optimized_bytes,0,k,-1); free(optimized); }
+    if(!ok) ok=resot_dk_prep_spirv(code,bytes,0,k,-1);
+    free(code);
+    return ok;
+}
+/* Vertex programs: the default translation modes only (ng_translated_vs:
+ * variant 5, or the user's skin mode, 4 by default, with relative constants). */
+static int ng_prep_variant(const uint32_t *packed,uint32_t count)
+{
+    extern volatile int g_resot_ab_vs_variant;
+    int v=g_resot_ab_vs_variant;
+    for(uint32_t k=0;k<count;k++) if(packed[k*4]&0x2000000u) return v==0 || v==4 ? v : -1;
+    return v==3 ? -1 : 5;
+}
+static char *ng_prep_vertex_source(const uint32_t *packed,uint32_t count,int variant)
+{
+    return variant==5 ? resot_translate_vertex_dialect_x(ng_translated_vertex_head,packed,count,0,0,1)
+                      : resot_translate_vertex_exact(ng_translated_vertex_head,packed,count,1);
+}
+static uint64_t ng_prep_vertex_key(const char *source,int variant)
+{
+    uint64_t key=ng_src_hash(0,source,strlen(source));
+    return ng_src_hash(key,&variant,sizeof variant);
+}
+extern void resot_prep_nv2a_vsh_set_load_slot(uint32_t slot);
+extern void resot_prep_nv2a_vsh_set_start_slot(uint32_t slot);
+extern void resot_prep_nv2a_vsh_set_cxt_write(uint32_t enable);
+extern void resot_prep_nv2a_vsh_program_words(const uint32_t *words,uint32_t count);
+extern void resot_prep_nv2a_vsh_set_instruction(uint32_t slot,const uint32_t words[4]);
+extern uint32_t resot_prep_nv2a_vsh_pack_gpu(const uint32_t **words,const uint8_t **inputs,uint32_t *ninputs);
+/* raw: NV2A instructions as uploaded (the game's shaders.bin); packed: the words
+ * ng_translated_vs is given. In the packer's private copy (nv2a_vsh_prep.c): any
+ * thread, one at a time. */
+uint32_t nv2a_ng_pack_vertex(const uint32_t *raw,uint32_t count,uint32_t *packed)
+{
+    const uint32_t *words; const uint8_t *inputs; uint32_t ninputs=0,n;
+    static const uint32_t none[4];
+    if(!count || count>NV2A_VSH_SLOTS) return 0;
+    resot_prep_nv2a_vsh_set_load_slot(0); resot_prep_nv2a_vsh_program_words(raw,count*4);
+    resot_prep_nv2a_vsh_set_start_slot(0); resot_prep_nv2a_vsh_set_cxt_write(0);
+    n=resot_prep_nv2a_vsh_pack_gpu(&words,&inputs,&ninputs);
+    if(n) memcpy(packed,words,(size_t)n*16);
+    for(uint32_t i=0;i<count;i++) resot_prep_nv2a_vsh_set_instruction(i,none);
+    resot_prep_nv2a_vsh_set_load_slot(0);
+    return n;
+}
+/* The source-cache key of a packed program (it is translated to find it), 0
+ * when it is not translated at all in the current mode. */
+uint64_t nv2a_ng_vertex_key(const uint32_t *packed,uint32_t count)
+{
+    int variant=ng_prep_variant(packed,count);
+    char *source=variant<0?NULL:ng_prep_vertex_source(packed,count,variant);
+    uint64_t key=source?ng_prep_vertex_key(source,variant):0;
+    free(source);
+    return key;
+}
+int nv2a_ng_vertex_cached(uint64_t key) { return resot_dk_src_cache_known(key,1)==1; }
+int nv2a_ng_prepare_vertex(const uint32_t *packed,uint32_t count)
+{
+    int variant=ng_prep_variant(packed,count), ok=0;
+    char *source=variant<0?NULL:ng_prep_vertex_source(packed,count,variant);
+    size_t bytes=0;
+    uint32_t *code;
+    if(!source) return 0;
+    code=resot_compile_vertex(source,&bytes);
+    if(code) { ok=resot_dk_prep_spirv(code,bytes,1,ng_prep_vertex_key(source,variant),variant==4?0:-1); free(code); }
+    free(source);
+    return ok;
+}
+#endif
 
 static void ng_shutdown(void)
 {

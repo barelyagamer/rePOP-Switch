@@ -55,8 +55,9 @@ own GPU.
    Homebrew Menu opens with full memory, then choose **rePOP**. Started from the album (applet
    mode), it stops with a message: applet mode does not have enough memory.
 
-The first start takes longer while shaders are compiled. They are cached in
-`SD:/switch/rePOP/shadercache/`, so later starts are faster.
+The first start shows "Preparing shaders for smooth play" and can take a few minutes. It happens
+once (B skips it; the rest is then prepared on the next start). Shaders are cached in
+`SD:/switch/rePOP/shadercache/`, so keep that folder when you update.
 
 ## Controls
 
@@ -102,6 +103,11 @@ deleting the game.
 - Some lighting may look different from the original in places.
 
 ## Changes
+
+**v1.2**
+- Shaders are now prepared once on the first start, to cut the stutters the first time something
+  new appears.
+- Fixed the sound sometimes cutting out for good, and the freeze that could follow it.
 
 **v1.1**
 - Fixed scenery and the Prince vanishing for a moment in busy areas (for example the tower and

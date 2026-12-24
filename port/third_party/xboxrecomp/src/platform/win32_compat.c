@@ -1628,10 +1628,37 @@ VOID GetLocalTime(LPSYSTEMTIME st)
     fill_systemtime(st, &tm, ts.tv_nsec);
 }
 
+/* RE-SoT (2026-12-23, from reWW clock33): the monotonic clock, counted from the
+ * start of the program (plus 100 s, like a console that has been on for a moment)
+ * instead of from whatever the system uses. On the Switch CLOCK_MONOTONIC is the
+ * date (seconds since 1970), so GetTickCount began at a random place and wrapped
+ * once every 49.7 days of calendar time, and code that scales the counter
+ * overflowed at fixed moments of the day (reWW console run 20: the sound thread
+ * waited forever). RESOT_TEST_CLOCK_WRAP=N (test): starts so that
+ * counter * 1000000 passes 2^63 N seconds in, which is what happened there. */
+static void mono_now(struct timespec *ts)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    extern void resot_mono_init(void);
+    extern struct timespec g_mono_base;
+    pthread_once(&once, resot_mono_init);
+    clock_gettime(CLOCK_MONOTONIC, ts);
+    ts->tv_sec -= g_mono_base.tv_sec;
+    ts->tv_nsec -= g_mono_base.tv_nsec;
+    if (ts->tv_nsec < 0) { ts->tv_nsec += 1000000000L; ts->tv_sec--; }
+}
+struct timespec g_mono_base;
+void resot_mono_init(void)
+{
+    const char *e = getenv("RESOT_TEST_CLOCK_WRAP");
+    clock_gettime(CLOCK_MONOTONIC, &g_mono_base);
+    g_mono_base.tv_sec -= e && *e ? 2370406 - atoi(e) : 100;   /* 2^63/1e15 + 128 * 2^64/1e15 s */
+}
+
 ULONGLONG GetTickCount64(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    mono_now(&ts);
     return (ULONGLONG)ts.tv_sec * 1000ULL + (ULONGLONG)ts.tv_nsec / 1000000ULL;
 }
 
@@ -1640,7 +1667,7 @@ DWORD GetTickCount(void) { return (DWORD)GetTickCount64(); }
 BOOL QueryPerformanceCounter(PLARGE_INTEGER count)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    mono_now(&ts);
     count->QuadPart = (LONGLONG)ts.tv_sec * 1000000000LL + ts.tv_nsec;
     return TRUE;
 }

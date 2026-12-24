@@ -129,6 +129,7 @@ set(RUNTIME_SOURCES
     ${RT}/kernel/kernel_thunks.c ${RT}/kernel/kernel_bridge.c ${RT}/kernel/xbox_memory_layout.c
     ${RT}/kernel/guest_vmem.c ${RT}/kernel/icall_feedback.c ${RT}/kernel/recomp_trace.c
     ${RT}/kernel/nv2a_pb_scan.c ${RT}/kernel/nv2a_pb_exec.c ${RT}/kernel/nv2a_vsh_interp.c
+    ${RT}/kernel/nv2a_vsh_prep.c
     ${RT}/kernel/nv2a_combiner.c
     ${RT}/audio/dsound_device.c ${RT}/audio/wma_decoder.c
     ${RT}/apu/apu_core.c ${RT}/apu/apu_vp.c ${RT}/apu/apu_dsp.c ${RT}/apu/apu_mmio_hook.c
@@ -148,6 +149,8 @@ set(HOST_SOURCES
     ${HOST}/src/font_switch.c
     ${HOST}/src/menu_switch.c
     ${HOST}/src/splash_switch.c
+    ${HOST}/src/prepare_switch.c
+    ${HOST}/src/combiner_list.c
     ${HOST}/src/splash_data.S
     ${HOST}/src/pgo_switch.c
     ${HOST}/src/newlib_switch.c

@@ -1,0 +1,33 @@
+/* RE-SoT (2026-12-23, from reWW): a second, private copy of the vertex program decoder and packer, for
+ * shader preparation. The renderer's copy holds the program memory of the frame
+ * being drawn; packing a program there from another thread would change it.
+ * One thread at a time: the boot preparation, then resot_nx_vertex_created's. */
+#define nv2a_vsh_constant resot_prep_nv2a_vsh_constant
+#define nv2a_vsh_constant_component resot_prep_nv2a_vsh_constant_component
+#define nv2a_vsh_constant_generation resot_prep_nv2a_vsh_constant_generation
+#define nv2a_vsh_constant_word resot_prep_nv2a_vsh_constant_word
+#define nv2a_vsh_constant_words resot_prep_nv2a_vsh_constant_words
+#define nv2a_vsh_constants resot_prep_nv2a_vsh_constants
+#define nv2a_vsh_emit_hlsl resot_prep_nv2a_vsh_emit_hlsl
+#define nv2a_vsh_gpu_const_count resot_prep_nv2a_vsh_gpu_const_count
+#define nv2a_vsh_input_mask resot_prep_nv2a_vsh_input_mask
+#define nv2a_vsh_pack_gpu resot_prep_nv2a_vsh_pack_gpu
+#define nv2a_vsh_pos_w_inputs resot_prep_nv2a_vsh_pos_w_inputs
+#define nv2a_vsh_program_generation resot_prep_nv2a_vsh_program_generation
+#define nv2a_vsh_program_key resot_prep_nv2a_vsh_program_key
+#define nv2a_vsh_program_memo resot_prep_nv2a_vsh_program_memo
+#define nv2a_vsh_program_small resot_prep_nv2a_vsh_program_small
+#define nv2a_vsh_program_word resot_prep_nv2a_vsh_program_word
+#define nv2a_vsh_program_words resot_prep_nv2a_vsh_program_words
+#define nv2a_vsh_run resot_prep_nv2a_vsh_run
+#define nv2a_vsh_run_pos resot_prep_nv2a_vsh_run_pos
+#define nv2a_vsh_run_pos_w resot_prep_nv2a_vsh_run_pos_w
+#define nv2a_vsh_set_constant resot_prep_nv2a_vsh_set_constant
+#define nv2a_vsh_set_constant_load resot_prep_nv2a_vsh_set_constant_load
+#define nv2a_vsh_set_cxt_write resot_prep_nv2a_vsh_set_cxt_write
+#define nv2a_vsh_set_instruction resot_prep_nv2a_vsh_set_instruction
+#define nv2a_vsh_set_load_slot resot_prep_nv2a_vsh_set_load_slot
+#define nv2a_vsh_set_start_slot resot_prep_nv2a_vsh_set_start_slot
+#define nv2a_vsh_take_cache_stats resot_prep_nv2a_vsh_take_cache_stats
+#define nv2a_vsh_take_stats resot_prep_nv2a_vsh_take_stats
+#include "nv2a_vsh_interp.c"

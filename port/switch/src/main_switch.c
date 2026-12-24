@@ -1069,6 +1069,8 @@ int main(int argc, char **argv)
     {
         extern void resot_nx_splash(void);
         resot_nx_splash();   /* "Ported by Barely A Gamer", ~5 s; before the renderer takes the window */
+        extern void resot_nx_prepare_shaders(const char *game_dir);
+        resot_nx_prepare_shaders(s_game_dir);   /* RE-SoT (2026-12-23): shaders the SD cache lacks, before the game (prepare_switch.c) */
     }
 
     pthread_attr_init(&attr);
