@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Sands of Time installer for Nintendo Switch</title>
+<meta name="description" content="Turn your own Xbox disc of Prince of Persia: The Sands of Time into a ready-to-copy package for the Nintendo Switch. Everything runs in your browser.">
+<meta name="theme-color" content="#06101a">
+<meta property="og:title" content="The Sands of Time installer for Nintendo Switch">
+<meta property="og:description" content="Turn your own Xbox disc into a ready-to-copy package for the Switch. Everything runs in your browser.">
+<meta property="og:image" content="https://barelyagamer.github.io/rePOP-Switch/art/share.jpg">
+<meta property="og:url" content="https://barelyagamer.github.io/rePOP-Switch/">
+<link rel="icon" type="image/png" href="./art/icon-64.png">
+<link rel="apple-touch-icon" href="./art/icon-180.png">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div class="page">
+
+<header class="hero">
+  <img class="cover" src="./art/cover.webp" width="1024" height="1024" alt="Prince of Persia: The Sands of Time cover art: the Prince on a palace wall with his sword drawn">
+  <div class="intro">
+    <h1>Install The Sands of Time on your Nintendo Switch</h1>
+    <p>Pick your own Xbox disc image and this page builds a package that is ready for your SD card.
+      Everything happens in this browser: nothing is uploaded.</p>
+    <ul class="links">
+      <li><a href="https://github.com/barelyagamer/rePOP-Switch">Source and credits</a></li>
+      <li><a href="https://github.com/barelyagamer/rePOP-Switch/issues">Report a problem</a></li>
+      <li><a href="https://www.youtube.com/@barelyagamer1">Barely A Gamer on YouTube</a></li>
+    </ul>
+  </div>
+</header>
+
+<main class="steps">
+
+<section class="card">
+  <h2><span class="n">1</span> Choose your disc image</h2>
+  <p>You need your own copy of the game for the <b>original Xbox</b>, as an <code>.iso</code> file. The supported
+    version is:</p>
+  <p class="version">Prince of Persia: The Sands of Time<br>Xbox, USA (NTSC)</p>
+  <ul>
+    <li>Both kinds of image work: the small one (<b>XISO</b>, about 2.3 GB) and the full disc (<b>redump</b>, about 7 GB).</li>
+    <li>The name of your file doesn't matter. The installer checks the game inside and tells you if it's a different version.</li>
+    <li>The European (PAL) disc and the demo don't work, and neither do the PlayStation 2, GameCube and PC versions.</li>
+  </ul>
+  <div class="pick" id="pick">
+    <input type="file" id="iso" accept=".iso,.xiso">
+    <label class="btn steel" for="iso">Choose disc image</label>
+    <span id="picked">Nothing chosen yet.</span>
+  </div>
+  <p class="note">Free space you need: about 5 GB on this computer and about 8 GB on the SD card. Your Switch needs
+    custom firmware (Atmosphère) with the Homebrew Menu.</p>
+</section>
+
+<section class="card">
+  <h2><span class="n">2</span> Create the zip</h2>
+  <p>Press the button and save <code>SandsOfTime-switch.zip</code>. Keep this tab open until it says <b>Done</b>.</p>
+  <button class="btn" id="go" disabled>Create zip</button>
+  <progress id="bar" value="0" max="1" aria-label="Progress"></progress>
+  <div id="pct"></div>
+  <ul id="log" aria-live="polite"></ul>
+</section>
+
+<section class="card">
+  <h2><span class="n">3</span> Copy it to your SD card</h2>
+  <ol>
+    <li>Turn the Switch off, put its SD card in your computer, and unzip <code>SandsOfTime-switch.zip</code>.</li>
+    <li>Copy the <code>switch</code> folder from the zip to the root of the SD card.</li>
+    <li>Eject the card safely and put it back in the Switch.</li>
+  </ol>
+  <p class="warn"><b>If your computer asks, choose Merge, not Replace.</b> Replace would delete the other homebrew
+    in your <code>switch</code> folder, and your saves if you already have the game.</p>
+  <p>The card should then look like this:</p>
+<pre>SD card
+└── switch
+    └── rePOP
+        ├── rePOP.nro
+        └── game
+            ├── default.xbe
+            ├── prince.bf
+            ├── shaders.bin
+            └── MEDIA, POP1, POP2, SOUND, VIDEO …</pre>
+</section>
+
+<section class="card">
+  <h2><span class="n">4</span> Start the game</h2>
+  <p>On the Switch, the game is called <b>rePOP</b>.</p>
+  <ol>
+    <li>Hold <kbd>R</kbd> while you start any installed game, and keep holding it until the Homebrew Menu opens.</li>
+    <li>Choose <b>rePOP</b>.</li>
+  </ol>
+  <p class="warn"><b>Don't open the Homebrew Menu from the album for this game.</b> There isn't enough memory that way, and it
+    stops with a message.</p>
+
+  <h3>The first start takes a few minutes</h3>
+  <p>The game prepares its shaders once, with a progress bar. Let it finish. If you skip it with <kbd>B</kbd>, the game may
+    stutter, and the rest is prepared on the next start.</p>
+
+  <h3>Optional: an icon on the HOME screen, with Sphaira</h3>
+  <p>You do this once. After that, you start it like any other game.</p>
+  <ol>
+    <li>Open <b>Sphaira</b> on your Switch and go to its <b>Homebrew</b> list.</li>
+    <li>Highlight <b>rePOP</b> and press <kbd>X</kbd> for <b>Options</b>.</li>
+    <li>Choose <b>Install Forwarder</b>. If Sphaira says installing is turned off, turn it on when it asks.</li>
+    <li>On the <b>Forwarder Creation</b> screen, go to <b>Address Space</b> and press <kbd>A</kbd> to change
+      <b>36-bit (Default)</b> to <b>39-bit</b>. Leave everything else as it is.</li>
+    <li>Choose <b>Create Forwarder</b> and wait until it's done.</li>
+    <li>Go to the HOME screen and start the new <b>rePOP</b> icon.</li>
+  </ol>
+  <p class="note">Don't rename or move <code>rePOP.nro</code> afterwards, or the icon stops working. Sphaira warns that installed
+    apps can get a console banned from Nintendo's online services. Use an emuMMC that stays offline.</p>
+</section>
+
+<section class="card">
+  <h2>Already playing an older version?</h2>
+  <p>You don't need this installer to update. Download <code>rePOP.nro</code> from the
+    <a href="https://github.com/barelyagamer/rePOP-Switch/releases/latest">latest release</a> and copy it over the old one at
+    <code>switch/rePOP/rePOP.nro</code>. Leave the other folders alone and your saves and settings stay as they are.</p>
+</section>
+
+<section class="card">
+  <h2>Controls and settings</h2>
+  <p>Press <kbd>−</kbd> and <kbd>+</kbd> together in the game to open the settings menu. Up and Down choose a row,
+    <kbd>A</kbd> changes it, <kbd>B</kbd> closes the menu. The game keeps running behind it, so pause first.</p>
+  <table>
+    <thead><tr><th scope="col">Setting</th><th scope="col">Choices</th></tr></thead>
+    <tbody>
+      <tr><td>FPS counter</td><td>On, Off</td></tr>
+      <tr><td>Frame cap</td><td>30 or 60 FPS</td></tr>
+      <tr><td>Resolution</td><td>480p (default), 540p, 720p</td></tr>
+      <tr><td>Infinite health</td><td>On, Off</td></tr>
+      <tr><td>Infinite sand</td><td>On, Off</td></tr>
+    </tbody>
+  </table>
+  <h3>Buttons</h3>
+  <table>
+    <thead><tr><th scope="col">Switch</th><th scope="col">Xbox</th><th scope="col">In the game</th></tr></thead>
+    <tbody>
+      <tr><td><kbd>B</kbd></td><td>A</td><td>Action: jump, climb, confirm</td></tr>
+      <tr><td><kbd>Y</kbd></td><td>X</td><td>Attack with the sword</td></tr>
+      <tr><td><kbd>X</kbd></td><td>Y</td><td>Use the dagger</td></tr>
+      <tr><td><kbd>A</kbd></td><td>B</td><td>Cancel: drop down, go back</td></tr>
+      <tr><td><kbd>ZR</kbd></td><td>Right trigger</td><td>Special action: wall run; block in a fight</td></tr>
+      <tr><td><kbd>ZL</kbd></td><td>Left trigger</td><td>Rewind time</td></tr>
+      <tr><td><kbd>L</kbd></td><td>White</td><td>Alternate view of the area</td></tr>
+      <tr><td><kbd>R</kbd></td><td>Black</td><td>Look around in first person</td></tr>
+      <tr><td><kbd>+</kbd></td><td>Start</td><td>Pause</td></tr>
+      <tr><td><kbd>−</kbd></td><td>Back</td><td>Cancel, go back</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2>If something goes wrong</h2>
+  <details>
+    <summary>“This is not the supported Sands of Time disc”</summary>
+    <p>Only the <b>USA (NTSC)</b> disc for the original Xbox is supported. A translated or modded copy doesn't work either.
+      If yours is an unchanged USA disc, please <a href="https://github.com/barelyagamer/rePOP-Switch/issues">report it</a> with
+      the code shown in the message.</p>
+  </details>
+  <details>
+    <summary>“This file is not an Xbox disc image”</summary>
+    <p>Pick the <code>.iso</code> file itself. If you have a <code>.zip</code>, <code>.7z</code> or <code>.rar</code>, unpack it first.</p>
+  </details>
+  <details>
+    <summary>The game says it needs title mode</summary>
+    <p>The Homebrew Menu was opened from the album. Close it, then hold <kbd>R</kbd> while you start an installed game.</p>
+  </details>
+  <details>
+    <summary>rePOP isn't in the Homebrew Menu</summary>
+    <p>Check that the file is at <code>switch/rePOP/rePOP.nro</code> on the SD card. If you see
+      <code>switch/switch/rePOP</code>, the folder was copied one level too deep: move <code>rePOP</code> up into the first
+      <code>switch</code> folder.</p>
+  </details>
+  <details>
+    <summary>The HOME screen icon shows an error</summary>
+    <p>Delete the icon and make it again, and check that <b>Address Space</b> says <b>39-bit</b>. The game must be at
+      <code>switch/rePOP/rePOP.nro</code>.</p>
+  </details>
+  <details>
+    <summary>The frame rate drops</summary>
+    <p>It runs at 60 FPS most of the time and can dip to about 47 to 50 in large fights. 480p in the settings menu is the
+      fastest.</p>
+  </details>
+  <details>
+    <summary>The game stops, or something looks wrong</summary>
+    <p><a href="https://github.com/barelyagamer/rePOP-Switch/issues">Open an issue</a>, say where in the game it happened, and
+      attach the newest file from <code>switch/rePOP/logs</code>.</p>
+  </details>
+  <details>
+    <summary>Where are my saves?</summary>
+    <p>In <code>switch/rePOP/saves</code> on the SD card. Copy that folder somewhere safe before you delete the game or
+      change the card.</p>
+  </details>
+</section>
+
+</main>
+
+<footer>
+  <p>Ported by Barely A Gamer, based on <a href="https://github.com/FulGerNet/rePOP">reSOT by FulGerNet</a>.
+    Installer modelled on <a href="https://github.com/StevensND/nfsmw-nx-installer">nfsmw-nx-installer</a> by StevensND.</p>
+  <p>Prince of Persia and Prince of Persia: The Sands of Time are trademarks of Ubisoft Entertainment. The cover artwork and logo
+    are © Ubisoft Entertainment. All rights reserved. This is an unofficial fan project, not affiliated with or endorsed
+    by Ubisoft, Nintendo or Microsoft. Nintendo Switch is a trademark of Nintendo; Xbox is a trademark of Microsoft.</p>
+  <p>This site does not host disc images or game data. Your disc image is read only inside your browser, is never uploaded,
+    and its files are copied straight into the zip on your computer. You need your own legally obtained copy of the game.</p>
+</footer>
+
+</div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
