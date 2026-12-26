@@ -2,6 +2,8 @@
 
 **Prince of Persia: The Sands of Time (Xbox), running natively on the Nintendo Switch.**
 
+**[Open the web installer](https://barelyagamer.github.io/rePOP-Switch/)** &nbsp;|&nbsp; **[Download the latest version](../../releases/latest)**
+
 rePOP is an **unofficial** Switch port of [reSOT](https://github.com/FulGerNet/rePOP), a static
 recompilation of the original Xbox game to native code. It is not made by or affiliated with the
 reSOT authors; please report Switch problems here, not to reSOT. The game's own code runs as a native Switch program
@@ -17,12 +19,29 @@ own GPU.
 
 - A Nintendo Switch (any model, including the Lite) running custom firmware (Atmosphère) with
   the Homebrew Menu.
-- Your own **Prince of Persia: The Sands of Time** Xbox disc, **USA / NTSC** version, dumped to
-  files (see step 2).
+- Your own **Prince of Persia: The Sands of Time** disc for the **original Xbox**, **USA / NTSC**
+  version, as a disc image (`.iso`). Both an XISO (about 2.3 GB) and a full redump image (about
+  7 GB) work.
 - About **8 GB free** on the SD card: about 2.3 GB for the game files, plus about 5 GB that the
   game uses for its Xbox hard-disk images and saves.
+- About 5 GB free on your computer while you install (the zip, and the folder you unzip from it).
 
 ## Installing
+
+### With the web installer (easiest)
+
+1. Open the **[web installer](https://barelyagamer.github.io/rePOP-Switch/)** in your browser.
+2. Pick your own disc image and press **Create zip**. Everything happens on your own computer:
+   nothing is uploaded.
+3. Unzip `SandsOfTime-switch.zip` and copy its `switch` folder to the root of your SD card. If your
+   computer asks, choose **Merge**, not Replace: Replace would delete your other homebrew and your
+   saves.
+4. Start it in title mode, as in step 3 below.
+
+**Updating from an older version?** Only replace `SD:/switch/rePOP/rePOP.nro` with the one from the
+[latest release](../../releases/latest). Your saves and settings stay as they are.
+
+### By hand
 
 1. **Download `rePOP.nro`** from the [Releases](../../releases) page and copy it to
    `SD:/switch/rePOP/rePOP.nro`.
@@ -49,7 +68,8 @@ own GPU.
    ```
 
    Only the USA retail `default.xbe` is accepted. Its SHA-256 is
-   `753C58B191279BF4D1A8B28A936DF36AA222ED566487AB1FBDFCD090E91EE379`.
+   `753C58B191279BF4D1A8B28A936DF36AA222ED566487AB1FBDFCD090E91EE379`. If the game refuses yours,
+   use the web installer: it also handles full disc images, where this file differs slightly.
 
 3. **Start it in title mode (full memory).** Hold **R** while you start any installed game, so the
    Homebrew Menu opens with full memory, then choose **rePOP**. Started from the album (applet
@@ -66,12 +86,13 @@ The buttons follow their **position** on an Xbox controller:
 | Switch | Action |
 | --- | --- |
 | B (bottom) | Jump / confirm |
-| A (right) | Roll / drop / back |
+| A (right) | Cancel / drop down / back |
 | Y (left) | Sword |
 | X (top) | Dagger |
 | ZL | Left trigger (rewind time) |
 | ZR | Right trigger (special actions) |
-| L / R | First-person look / alternate camera |
+| L | Alternate view of the area |
+| R | First-person look |
 | + | Start (pause) |
 | − | Back |
 | − and + together | **rePOP settings menu** |
@@ -84,6 +105,7 @@ The buttons follow their **position** on an Xbox controller:
 | Frame cap | 30 / 60 FPS |
 | Resolution | 480p (default) / 540p / 720p |
 | Infinite health | On / Off |
+| Infinite sand | On / Off |
 
 Up/Down picks a row, A (or Left/Right) changes it, and B closes the menu. While it is open the
 game keeps running but ignores your buttons, so open it from the pause menu during fights. Settings are saved in `SD:/switch/rePOP/resot-options.ini`.
@@ -151,6 +173,8 @@ See [NOTICE.md](NOTICE.md) for the full list.
 - **xboxrecomp** (MIT), with parts derived from **xemu** (LGPL-2.1-or-later).
 - The Switch host borrows its approach and small pieces from
   [**street2-nx**](https://github.com/xsaja/street2-nx) by xsaja (GPL-3.0).
+- The [web installer](https://barelyagamer.github.io/rePOP-Switch/) (branch `gh-pages`) is modelled on
+  [nfsmw-nx-installer](https://github.com/StevensND/nfsmw-nx-installer) by StevensND.
 - Performance ideas from [**brextreme-nx**](https://github.com/xsaja/brextreme-nx) by xsaja
   (studied as a reference; no code used).
 - The PGO speed-up (profile-guided optimisation) and LTO setup follow
