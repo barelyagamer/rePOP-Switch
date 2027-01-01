@@ -1,10 +1,10 @@
 {
- "version": "1.2",
+ "version": "2",
  "files": [
   {
    "path": "rePOP.nro",
-   "size": 35963473,
-   "sha256": "ba9cd85336d6fabe014f71770ba58e9e315bf888017afdf2a6099063225a26f9"
+   "size": 30691921,
+   "sha256": "9fbe9d49552a742a46a6617494c58836534ee7da3c5a9738928fa835d22cc89e"
   }
  ]
 }
