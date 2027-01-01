@@ -52,10 +52,10 @@ static const char *const s_native_joy[25] = {
 static const char *const s_cap_names[] = {"30", "60", "120", "None"};
 #if defined(__SWITCH__)
 /* RE-SoT (Switch): the resolutions the console handles; 112 is 540p
- * (112.5%, nv2a_native_scale.h). 480p by default. */
+ * (112.5%, nv2a_native_scale.h). 720p by default since v2 (480p before). */
 static const int s_render_scales[] = {100,112,150};
 static const char *const s_render_names[] = {"480p","540p","720p"};
-#define RENDER_DEFAULT 0
+#define RENDER_DEFAULT 2
 #else
 static const int s_render_scales[] = {50,75,100,150,225,300};
 static const char *const s_render_names[] = {"240p (0.5x)","360p (0.75x)","480p (1x)","720p (1.5x)","1080p (2.25x)","1440p (3x)"};
@@ -179,6 +179,9 @@ static int save_config(void)
     }
     fprintf(f, "[Graphics]\nRenderer=vulkan\nFPSLimit=%d\nVSync=%d\nInternalResolutionPercent=%d\n",
             s_fps, s_vsync,s_render_scales[s_resolution]);
+#if defined(__SWITCH__)
+    fprintf(f,"ResolutionDefault=720\n"); /* written by v2 and later, see the load below */
+#endif
     fprintf(f,"GraphicsPreset=%d\n",s_post_quality);
 #if defined(__SWITCH__)
     fprintf(f,"ShowFPS=%d\n",s_show_fps);
@@ -528,7 +531,12 @@ void resot_options_init(void)
     s_texture_glow=s_post_quality==3;
     xbox_SetPostProcessingQuality(s_post_quality);
     {
-        int percent=ini_get("Graphics","InternalResolutionPercent",100);
+        int percent=ini_get("Graphics","InternalResolutionPercent",s_render_scales[RENDER_DEFAULT]);
+#if defined(__SWITCH__)
+        /* v1.x wrote its default, 480p, into the file with every other setting. Such a file
+         * (no ResolutionDefault line) gets today's default; 480p chosen in v2 or later stays. */
+        if (percent==100 && ini_get("Graphics","ResolutionDefault",0)!=720) percent=s_render_scales[RENDER_DEFAULT];
+#endif
         s_resolution=RENDER_DEFAULT;
         for (int r=0;r<RENDER_COUNT;r++) if (s_render_scales[r]==percent) s_resolution=r;
         xbox_SetRenderScalePercent(s_render_scales[s_resolution]);

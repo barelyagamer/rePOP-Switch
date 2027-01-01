@@ -124,7 +124,9 @@ static struct {
     void *ra;
     uint32_t guest_ra, guest_esp;   /* the host ra only ever names the bridge */
 } s_holders[IRQL_HOLDERS];
+#ifndef RESOT_REGS_PINNED
 extern RECOMP_TLS uint32_t g_esp;
+#endif
 
 static void irql_holder_add(void *ra)
 {
@@ -837,6 +839,14 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
         *Result = AV_PACK_HDTV
                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
                 | AV_REFRESH_60Hz;
+        /* reT2T: a game that asks for a widescreen mode (D3DPRESENTFLAG_WIDESCREEN) gets E_FAIL
+         * from CreateDevice unless this word says the TV is 16:9 (D3D 0x004EBA0C, bit 0x00010000).
+         * Same answer as XC_VIDEO in kernel_xbox.c. */
+        {
+            const char *wide = getenv("RESOT_NATIVE_WIDE");
+            if (wide && *wide == '1')
+                *Result |= AV_SCREEN_WIDE;
+        }
         break;
 
     case AV_OPTION_QUERY_MODE:
@@ -1134,6 +1144,22 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
  * whatever the host had been running for.
  * ========================================================================= */
 #define XBOX_TSC_HZ 733333333ull
+
+/* RE-WW: TV encoder field pin, read by WW's D3D ISR at 0x00497D7D.
+ * The alternating-read approximation follows xemu acpi_xbox.c (GPIO +0xC0)
+ * and Cxbx EmuX86.cpp (0x80C0 byte read); this is not a GPU busy bit.
+ * https://github.com/xemu-project/xemu/blob/25e1ee2fd59a451f2ab57e825b4f8a5414220c8b/hw/xbox/acpi_xbox.c#L48-L61
+ * https://github.com/Cxbx-Reloaded/Cxbx-Reloaded-legacy/blob/96aabe72e238674a22a61695fb6f5295259edf62/src/devices/x86/EmuX86.cpp#L81-L85
+ * The lifter reports unsupported ports through RECOMP_UNIMPL and preserves AL.
+ */
+int xbox_ReadPort8(uint16_t port, uint8_t *value)
+{
+    static volatile LONG field_reads;
+    if (port != 0x80C0u)
+        return 0;
+    *value = (uint8_t)((InterlockedIncrement(&field_reads) & 1) << 5);
+    return 1;
+}
 
 uint64_t xbox_ReadTimeStampCounter(void)
 {

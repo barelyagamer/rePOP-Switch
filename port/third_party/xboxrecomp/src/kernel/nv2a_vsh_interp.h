@@ -55,6 +55,14 @@ void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
 int  nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 /* RE-SoT: oPos only (the instructions that reach it). */
 int  nv2a_vsh_run_pos(const float in[NV2A_VSH_INPUTS][4], float pos[4]);
+/* reWW: oPos.w alone of the program that would run now: 0 when it has to be run whole,
+ * else *mask = the vertex inputs nv2a_vsh_run_pos_w reads (the others may be unset). */
+int  nv2a_vsh_pos_w_inputs(uint32_t *mask);
+float nv2a_vsh_run_pos_w(const float in[NV2A_VSH_INPUTS][4]);
+/* reT2T: 0, or the form (1 to 3) in which the program that would run now copies ready-made screen vertices; pass_run is
+ * then nv2a_vsh_run for it, reading inputs 0, 3, 4 and 9 to 12 only. */
+uint32_t nv2a_vsh_pass_kind(void);
+void nv2a_vsh_pass_run(uint32_t kind, const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 /* RE-SoT: constants the packed GPU program reads (see nv2a_vsh_pack_gpu). */
 uint32_t nv2a_vsh_gpu_const_count(void);
 /* RE-SoT: inputs actually read by the current program, cached by generation. */
@@ -72,6 +80,13 @@ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
  * See the translation section at the end of nv2a_vsh_interp.c. */
 #include <stddef.h>
 uint32_t nv2a_vsh_program_generation(void);
+void nv2a_vsh_take_stats(uint32_t *decode, uint32_t *pack, uint32_t *pos); /* reWW */
+void nv2a_vsh_take_cache_stats(uint32_t *switches, uint32_t *hits); /* reWW */
+/* reWW: per-program memo slots (8), cleared when the cache entry is reused for
+ * another program; and the renderer's compact-program storage for the current
+ * program (*state 0 = not built yet). */
+void **nv2a_vsh_program_memo(void);
+uint32_t *nv2a_vsh_program_small(uint32_t **state, uint32_t **count);
 uint32_t nv2a_vsh_constant_generation(void);
 uint32_t nv2a_vsh_program_key(int *gpu_ok);
 size_t   nv2a_vsh_emit_hlsl(char *dst, size_t cap);

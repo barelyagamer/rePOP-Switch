@@ -203,15 +203,51 @@ static NTSTATUS xbox_wait_result_to_ntstatus(DWORD result, ULONG count)
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 extern int resot_is_title_thread(void);
 extern RECOMP_TLS uint32_t g_xbox_kernel_caller;
+#ifndef RESOT_REGS_PINNED
 extern RECOMP_TLS uint32_t g_esp;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 static uint64_t waitlog_now_us(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+/* reWW (diag, RESOT_WAIT_SUM=1): every title-thread wait summed by guest call
+ * site; the top sites every 10 s ([WAITSUM]). */
+#define WAITSUM_SLOTS 32
+static struct { uint32_t site; const void *h; uint64_t us; uint32_t n; } s_waitsum[WAITSUM_SLOTS];
+static void waitsum_add(uint32_t site, const void *h, uint64_t dt, uint64_t now)
+{
+    static int on = -1;
+    static uint64_t last, total;
+    unsigned i;
+    if (on < 0) { const char *e = getenv("RESOT_WAIT_SUM"); on = e && *e == '1'; }
+    if (!on) return;
+    for (i = 0; i < WAITSUM_SLOTS; i++)
+        if (!s_waitsum[i].n || (s_waitsum[i].site == site && s_waitsum[i].h == h)) break;
+    if (i < WAITSUM_SLOTS) { s_waitsum[i].site = site; s_waitsum[i].h = h; s_waitsum[i].us += dt; s_waitsum[i].n++; }
+    total += dt;
+    if (!last) last = now;
+    if (now - last >= 10000000u) {
+        fprintf(stderr, "[WAITSUM] over %.1f s: title waited %.0f ms in all\n", (now - last) / 1e6, total / 1000.0);
+        for (int k = 0; k < 8; k++) {
+            unsigned b = WAITSUM_SLOTS;
+            for (i = 0; i < WAITSUM_SLOTS; i++)
+                if (s_waitsum[i].n && (b == WAITSUM_SLOTS || s_waitsum[i].us > s_waitsum[b].us)) b = i;
+            if (b == WAITSUM_SLOTS) break;
+            DWORD by = 0;
+            const char *kind = w32_wait_describe((HANDLE)s_waitsum[b].h, &by);
+            fprintf(stderr, "[WAITSUM]   %8.1f ms %6u waits  site %08X  %s %p (released by %lu)\n",
+                    s_waitsum[b].us / 1000.0, s_waitsum[b].n, s_waitsum[b].site, kind, s_waitsum[b].h, (unsigned long)by);
+            s_waitsum[b].n = 0;
+        }
+        memset(s_waitsum, 0, sizeof s_waitsum);
+        total = 0; last = now;
+    }
 }
 static DWORD waitlog_wait(HANDLE h, DWORD ms, BOOL alertable)
 {
@@ -221,11 +257,13 @@ static DWORD waitlog_wait(HANDLE h, DWORD ms, BOOL alertable)
     DWORD r;
     uint32_t site;
     if (on < 0) { const char *e = getenv("RESOT_WAIT_LOG"); on = !(e && *e == '0'); }
-    if (!on || logged >= 200 || !resot_is_title_thread()) return WaitForSingleObjectEx(h, ms, alertable);
+    if (!on || !resot_is_title_thread()) return WaitForSingleObjectEx(h, ms, alertable);
     site = g_xbox_kernel_caller;
     t0 = waitlog_now_us();
     r = WaitForSingleObjectEx(h, ms, alertable);
     dt = waitlog_now_us() - t0;
+    waitsum_add(site, h, dt, t0 + dt);
+    if (logged >= 200) return r;
     if (dt >= 30000) {
         DWORD by = 0;
         const char *kind = w32_wait_describe(h, &by);
@@ -233,7 +271,7 @@ static DWORD waitlog_wait(HANDLE h, DWORD ms, BOOL alertable)
         /* first guest return addresses above the stack pointer (approximate) */
         for (k = 0; k < 64 && n < 3; k++) {
             uint32_t w = *(volatile uint32_t *)((uintptr_t)(g_esp + k * 4) + g_xbox_mem_offset);
-            if (w >= 0x00011000u && w < 0x00420000u) { if (n == 0) ret1 = w; else if (n == 1) ret2 = w; else ret3 = w; n++; }
+            if (w >= 0x00011000u && w < 0x004E4000u) { if (n == 0) ret1 = w; else if (n == 1) ret2 = w; else ret3 = w; n++; }
         }
         logged++;
         fprintf(stderr, "[WAITLOG] title waited %.1f ms on %s %p (result %lu), last released by thread %lu; "

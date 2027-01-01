@@ -49,6 +49,13 @@
 #endif
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
+
+/* reWW: inline. xbox_memory_layout.c is built without LTO (RESOT_PIN_REGS), so
+ * the getter stayed a call -- 72 call sites, several per vertex or per texture
+ * lookup; console run 13: ~4% of the executor's samples inside it. Same
+ * value, set once in xbox_MemoryLayoutInit before any guest code runs. */
+extern ptrdiff_t g_xbox_mem_offset;
+#define xbox_GetMemoryOffset() (g_xbox_mem_offset)
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 extern void xbox_FramebufferWindowStart(void);
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
@@ -254,6 +261,7 @@ typedef struct {
     uint32_t levels;                    /* mip levels, from FORMAT       */
     uint32_t filter;                    /* SET_TEXTURE_FILTER            */
     uint32_t border_color;             /* RE-SoT: SET_TEXTURE_BORDER_COLOR, ARGB. */
+    uint32_t bump[4];                   /* reT2T: SET_TEXTURE_SET_BUMP_ENV_MAT, floats: 00 01 11 10 */
     int      cube;                      /* FORMAT: six faces, not one    */
     int      valid;
 } Texture;
@@ -261,7 +269,13 @@ typedef struct {
 static struct {
     VertexAttr attr[NV_VERTEX_ATTRS];
     uint32_t   prim;                    /* SET_BEGIN_END parameter, 0 = ended */
-    uint16_t   idx[NV_MAX_INDICES];
+    /* reWW (perf): what the draw reads. Normally idx_buf, which the index
+     * methods and the inline/immediate paths fill; a direct draw points it at
+     * its record's indices for the length of draw_primitive instead of copying
+     * them in (console run 6 fight: that copy ~1% of the executor). Const:
+     * nothing may write through it. */
+    const uint16_t *idx;
+    uint16_t   idx_buf[NV_MAX_INDICES];
     uint32_t   idx_count;
     /* INLINE_ARRAY payload: vertices written straight into the pushbuffer
      * instead of into a buffer the title points at. Same vertex format, a
@@ -279,6 +293,9 @@ static struct {
     uint32_t   draws, verts, nonzero_draws;
     float      min_x, max_x, min_y, max_y;
     uint32_t color_offset, color_base, pitch, format;
+    uint32_t zeta_pitch;                /* reT2T: top half of SET_SURFACE_PITCH */
+    uint32_t shadow_func;               /* reT2T: SET_SHADOW_COMPARE_FUNC (0x1E6C), 0x200.. or 0..7 */
+    uint32_t st_test, st[7];            /* reT2T: stencil: 0x032C; write mask, function, reference, function mask, fail, depth fail, pass (0x0360..0x0378) */
     /* The surface the last batch actually drew into. A double-buffered title
      * has already pointed color_offset at the next buffer and cleared it by
      * the time the flip arrives, so dumping the current one dumps the frame
@@ -338,7 +355,10 @@ static struct {
      * Ignored before, they fought the surface for depth (the water glitch). */
     uint32_t poly_fill;                 /* POLY_OFFSET_FILL_ENABLE */
     float poly_scale, poly_bias;        /* POLYGON_OFFSET_SCALE_FACTOR / _BIAS */
-} s_gpu;
+} s_gpu = { .idx = s_gpu.idx_buf };
+/* reT2T: the format words last set by a vertex state token (direct_execute_vertex_state); not _set: something else set one since. */
+static uint32_t s_attr_formats[NV_VERTEX_ATTRS];
+static int s_attr_formats_set;
 
 /* Unhandled methods, ranked. The interesting output is not that something was
  * skipped but which things dominate, because that is the order to implement
@@ -360,9 +380,21 @@ static uint8_t  s_tex_set[(NV_TEX_LAST - NV_TEX_FIRST) / 4 + 1];
  * arrive normalised, rather than from a pitch and SET_TEXTURE_IMAGE_RECT with
  * coordinates in texels. Swizzled and block-compressed are both in this group,
  * and every place that used to test only for swizzled needs the pair. */
-static int tex_size_from_format(uint32_t fmt)
+static int tex_size_from_format_slow(uint32_t fmt)
 {
     return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt);
+}
+/* reWW (perf): one table load instead of the two format switches. Called
+ * several times per texture stage per draw; console run 13: ~1.7% of the
+ * executor inside it. Same answers, filled once before main. */
+static uint8_t s_tex_size_from_format[256];
+__attribute__((constructor)) static void tex_size_from_format_init(void)
+{
+    for (uint32_t f = 0; f < 256; f++) s_tex_size_from_format[f] = (uint8_t)tex_size_from_format_slow(f);
+}
+static inline int tex_size_from_format(uint32_t fmt)
+{
+    return fmt < 256 ? s_tex_size_from_format[fmt] : tex_size_from_format_slow(fmt);
 }
 
 static void tex_update_valid(Texture *t)
@@ -371,8 +403,19 @@ static void tex_update_valid(Texture *t)
             && (tex_size_from_format(t->color) || t->pitch);
 }
 
+#if defined(__SWITCH__)
+static int s_tex_record;
+__attribute__((constructor)) static void tex_record_ask(void) { s_tex_record = getenv("RESOT_PB_REPORT") != NULL; }
+#endif
 static void record_tex_reg(uint32_t method, uint32_t param)
 {
+#if defined(__SWITCH__)
+    /* reT2T: the report's record only; tex_stage_method has just worked out 'valid' (again here, at every texture register). */
+    if (!s_tex_record) return;
+    s_tex_reg[(method - NV_TEX_FIRST) / 4] = param;
+    s_tex_set[(method - NV_TEX_FIRST) / 4] = 1;
+    return;
+#endif
     s_tex_reg[(method - NV_TEX_FIRST) / 4] = param;
     s_tex_set[(method - NV_TEX_FIRST) / 4] = 1;
     /* A pitch is a linear texture's property. A swizzled one has no rows and
@@ -405,43 +448,53 @@ static void dump_texture_bmp(uint32_t seq);
 #define TEX_DUMP_SEQ_BASE 1000u
 #define TEX_DUMP_SEQ_MAX  40u
 
+/* RE-WW: a movie reached after a busy menu otherwise exhausts the bounded
+ * diagnostic sequence before its first frame. No effect unless requested. */
+static int texture_dump_gate_open(void)
+{
+    static const char *path;
+    static int checked;
+    FILE *f;
+    if (!checked) { checked = 1; path = getenv("RECOMP_TEX_DUMP_GATE"); }
+    if (!path || !*path) return 1;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
 static void note_texture_use(void)
 {
     int i;
 
     if (!s_gpu.texs[0].valid)
         return;
+#if defined(__SWITCH__)
+    {   /* reT2T: a developer's list, searched at every draw (3% of the drawing thread's branches): only when asked for. */
+        static int census = -1;
+        if (census < 0) census = getenv("RECOMP_TEX_CENSUS") || getenv("RECOMP_TEX_DUMP") || getenv("RECOMP_TEX_DUMP_EVERY");
+        if (!census) return;
+    }
+#endif
+    /* RE-WW: repeated captures must also see textures first bound after the
+     * 64-entry usage census is full. Keep that census independent of capture.
+     * RE-SoT: repeated frames distinguish a bad keyframe conversion from
+     * accumulating prediction errors; first-use captures alone cannot. */
+    {
+        static int every = -1;
+        static unsigned binds, seq;
+        if (every < 0) {
+            const char *e = getenv("RECOMP_TEX_DUMP_EVERY");
+            every = e ? atoi(e) : 0;
+        }
+        if (every > 0 && ++binds % (unsigned)every == 0
+            && seq < TEX_DUMP_SEQ_MAX && texture_dump_gate_open())
+            dump_texture_bmp(TEX_DUMP_SEQ_BASE + seq++);
+    }
     for (i = 0; i < s_tex_use_count; i++) {
         if (s_tex_use[i].offset == s_gpu.texs[0].offset
          && s_tex_use[i].color  == s_gpu.texs[0].color) {
             s_tex_use[i].batches++;
-            /* Dump a surface that is redrawn, every Nth time it is bound.
-             *
-             * First use alone cannot tell a decode error that is wrong in
-             * every frame from one that accumulates across them. A block
-             * transform that is wrong is wrong on its own, in the keyframe
-             * as much as anywhere; motion compensation that is wrong starts
-             * from a clean keyframe and smears further with each predicted
-             * frame after it. In a single frame the two look identical, and
-             * in a sequence they look nothing alike -- so the sequence is
-             * what has to be captured.
-             *
-             * It belongs on this side of the return: a video surface keeps
-             * one address for the whole film, so after the first frame it is
-             * only ever found here, and the first-use dump below never fires
-             * for it again. RECOMP_TEX_DUMP_EVERY=<n> sets the interval, and
-             * RECOMP_TEX_DUMP still names the files. */
-            {
-                static int every = -1;
-                static unsigned binds, seq;
-                if (every < 0) {
-                    const char *e = getenv("RECOMP_TEX_DUMP_EVERY");
-                    every = e ? atoi(e) : 0;
-                }
-                if (every > 0 && ++binds % (unsigned)every == 0
-                    && seq < TEX_DUMP_SEQ_MAX)
-                    dump_texture_bmp(TEX_DUMP_SEQ_BASE + seq++);
-            }
             return;
         }
     }
@@ -644,10 +697,15 @@ static inline void fetch_planned(const FetchPlan *p, uint32_t index, float out[4
         out[3] = (float)s[3] / 255.0f;
         return;
     case FETCH_FLOAT:
-        out[1] = out[2] = 0.0f;
-        out[3] = 1.0f;
-        memcpy(out, s, p->size * sizeof(float));
-        return;
+        /* reWW: a fixed-size copy per case, not memcpy(out, s, size*4): a
+         * variable length is a call into the library's memcpy per input per
+         * vertex (console run 2 executor profile, fetch_planned). */
+        switch (p->size) {
+        case 4: memcpy(out, s, 16); return;
+        case 3: memcpy(out, s, 12); out[3] = 1.0f; return;
+        case 2: memcpy(out, s, 8); out[2] = 0.0f; out[3] = 1.0f; return;
+        default: memcpy(out, s, 4); out[1] = out[2] = 0.0f; out[3] = 1.0f; return;
+        }
     default:
         break;
     }
@@ -1215,13 +1273,16 @@ static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb)
 static void dump_texture_bmp(uint32_t seq)
 {
     const char *prefix = getenv("RECOMP_TEX_DUMP");
+    /* RE-WW: inspect RGB beneath alpha when diagnosing a movie copy.
+     * This affects only diagnostic files, never guest pixels or GPU state. */
+    int opaque = getenv("RECOMP_TEX_DUMP_OPAQUE") != NULL;
     uint32_t w = s_gpu.texs[0].width, h = s_gpu.texs[0].height, x, y;
     uint32_t row_bytes, pad, filesz;
     uint8_t hdr[54];
     char path[512];
     FILE *f;
 
-    if (!prefix || !w || !h || w > 4096 || h > 4096)
+    if (!prefix || !w || !h || w > 4096 || h > 4096 || !texture_dump_gate_open())
         return;
     row_bytes = w * 3;
     pad = (4 - (row_bytes & 3)) & 3;
@@ -1247,7 +1308,7 @@ static void dump_texture_bmp(uint32_t seq)
             uint8_t px[3];
             if (!sample_texture(x, h - 1 - y, &argb))
                 argb = 0;
-            a = (argb >> 24) & 0xFFu;
+            a = opaque ? 255u : (argb >> 24) & 0xFFu;
             /* over mid-grey, so an alpha-only page is visible either way */
             px[0] = (uint8_t)(((argb & 0xFFu) * a + 128u * (255u - a)) / 255u);
             px[1] = (uint8_t)((((argb >> 8) & 0xFFu) * a + 128u * (255u - a)) / 255u);
@@ -1699,6 +1760,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
 #define NV_ZBUF_H 1024
 static struct { uint32_t offset; float *z; } s_zbufs[4];
 static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
+static int s_ftrace_small;      /* reT2T: "!trace N" (frame_trace_flip) */
 static int s_zbuf_next;
 
 static float zclear_value(void)
@@ -1778,10 +1840,10 @@ static uint32_t modulate(uint32_t t, const float c[4])
 static uint32_t tex_texel_bytes(uint32_t fmt)
 {
     switch (fmt) {
-    case 0x00: case 0x01: case 0x0B: case 0x13: case 0x19: case 0x1F:
+    case 0x00: case 0x01: case 0x0B: case 0x13: case 0x19: case 0x1B: case 0x1F:
         return 1;
     case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11:
-    case 0x1C: case 0x1D:
+    case 0x1C: case 0x1D: case 0x1A: case 0x20: /* reT2T: the last two, A8L8 */
         return 2;
     default:
         return 4;
@@ -2328,15 +2390,59 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
 
 /* RE-SoT: where the executor's time goes, reported with the frame rate. */
 static uint64_t s_hw_stat_vsh_ticks, s_hw_stat_draw_ticks, s_hw_stat_verts;
+static uint64_t s_hw_stat_pass, s_hw_stat_joined; /* reT2T: draws of ready-made screen vertices; of these, joined to the draw before */
 extern uint64_t g_nv2a_exec_ticks;      /* nv2a_pb_scan.c: time spent executing */
 
 /* RE-SoT: the Direct3D 11 rasteriser, which reads the state above. */
 #include "nv2a_direct.h" /* RE-SoT: read by the native encoder. */
+/* reT2T: lines the next draws will read (nv2a_direct.inc, direct_ahead), asked for a few at a time, as the processor holds only some
+ * ten at once: at every command, and at a few places inside a draw. */
+static struct { uint32_t head, tail; const void *at[64]; } s_ahead;
+static inline void ahead_push(const void *p) { if (s_ahead.tail - s_ahead.head < 64u) s_ahead.at[s_ahead.tail++ & 63u] = p; }
+static inline void ahead_run(uint32_t n)
+{
+    uint32_t h = s_ahead.head;
+    const uint32_t left = s_ahead.tail - h;
+    if (!left) return;
+    for (n = n < left ? n : left; n--; h++) __builtin_prefetch(s_ahead.at[h & 63u]);
+    s_ahead.head = h;
+}
+/* reT2T: the order in which a frame uses its things (index lists on either thread, textures): the last frame's, followed by place. In
+ * recordings of five scenes it named the next draw right 99.4 to 100 times in 100; "what followed this one last time" (reWW) was
+ * right 70 to 95 times, as a list drawn twice a frame has two followers. One thread each; only hints and first guesses come from it. */
+#define ORDER_MAX 4096u
+typedef struct { uint32_t frame, now, at, n[2]; uint16_t id[2][ORDER_MAX]; } Order;
+static inline void order_frame(Order *o, uint32_t frame)
+{
+    if (o->frame == frame) return;
+    o->frame = frame; o->now ^= 1u; o->n[o->now] = 0; o->at = 0;
+}
+static inline uint32_t order_next(const Order *o, uint32_t k)       /* the k-th from here (0: the next), ~0 past the end */
+{
+    const uint32_t old = o->now ^ 1u;
+    return o->at + k < o->n[old] ? o->id[old][o->at + k] : ~0u;
+}
+static inline void order_use(Order *o, uint32_t id)                 /* this one is used now */
+{
+    const uint32_t old = o->now ^ 1u, n = o->n[old], at = o->at;
+    const uint16_t *l = o->id[old];
+    if (o->n[o->now] < ORDER_MAX) o->id[o->now][o->n[o->now]++] = (uint16_t)id;
+    if (__builtin_expect(at < n && l[at] == id, 1)) { o->at = at + 1; return; }
+    for (uint32_t k = 1; k < 64; k++) {                             /* some left out or some new: the place is near */
+        if (at + k < n && l[at + k] == id) { o->at = at + k + 1; return; }
+        if (k <= 16 && k <= at && l[at - k] == id) { o->at = at - k + 1; return; }
+    }
+}
 /* RE-SoT: executor thread; the native encoder adds to these, nv2a_direct.inc reports them. */
 static uint64_t s_direct_res_hits, s_direct_res_changed, s_direct_res_new, s_direct_res_ring;
 static uint64_t s_direct_res_upload, s_direct_res_avoided, s_direct_res_resets;
+static uint64_t s_direct_res_renewed; /* reT2T: ng_res_renew */
 static uint64_t s_direct_res_probe_miss; /* RE-SoT: ng_resident_valid (Switch) */
 static uint64_t s_direct_res_checks[3]; /* RE-SoT: full small, full large, probes */
+/* reWW diag: why a stored mesh was stored again: [0] its source moved (spans),
+ * [1] constant input values, [2] other layout, [3] same key, bytes changed;
+ * [4..7] the source bytes copied for each. */
+static uint64_t s_direct_res_why[9]; /* [8]: the record was already drawn this frame */
 static uint32_t s_direct_source_bytes;
 /* RE-SoT: draws by how they reached the executor: [0] a direct Begin/End token,
  * [1] SET_BEGIN_END in the ring; then immediate, inline, indexed. Retail D3D12 and
@@ -2402,6 +2508,13 @@ void nv2a_gate_probe_report(void)
 static uint32_t gate_probe_draw(void)
 {
     uint32_t at, leaf=4, matched=4, hit=0;
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    {   /* reT2T: a door of The Sands of Time; a lock taken and four ranges compared at every draw here */
+        static int probe=-1;
+        if(probe<0) { const char *e=getenv("RESOT_GATE_TINT"); probe=e && atoi(e); }
+        if(!probe) return 4;
+    }
+#endif
     if (s_gpu.inline_active || !s_gpu.idx_count) return 4;
     at=(s_gpu.attr[0].offset+s_gpu.idx[0]*s_gpu.attr[0].stride)&0x0FFFFFFFu;
     gate_probe_lock();
@@ -2472,6 +2585,7 @@ static uint32_t gate_probe_draw(void)
 #endif
 
 static Nv2aVshOutput s_xf[NV_MAX_INDICES];
+static int s_imm_layout; /* reT2T: inline_buf holds Begin/End vertices, 16 float4 each (draw_immediate) */
 
 static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
 {
@@ -2622,11 +2736,12 @@ static int vmt_transform(const uint16_t *index, const uint32_t *pos, uint32_t co
 static void raster_batch_program(void)
 {
     uint32_t i, n = s_gpu.idx_count;
+    uint32_t pass = hw_active() ? nv2a_vsh_pass_kind() : 0; /* reT2T: ready-made screen vertices */
 
     /* RE-SoT: the host GPU runs the program itself when it can; what is left
      * below is the interpreter, for the software rasteriser and for the
      * programs that cannot be translated. */
-    if (hw_active() && hw_draw_program_batch()) {
+    if (!pass && hw_active() && hw_draw_program_batch()) {
         s_gpu.batches_program++;
         s_gpu.verts_program += n;
         if (s_gpu.texs[0].valid)
@@ -2634,6 +2749,27 @@ static void raster_batch_program(void)
         return;
     }
 
+    if (pass) { /* reT2T: a few copies a vertex, straight from the Begin/End payload where they came that way */
+        LARGE_INTEGER t0, t1;
+        t0.QuadPart = 0;
+        if (NG_TIMING) QueryPerformanceCounter(&t0);
+        if (s_imm_layout) {
+            for (i = 0; i < n; i++)
+                nv2a_vsh_pass_run(pass, (const float (*)[4])&s_gpu.inline_buf[s_gpu.idx[i] * IMM_VERTEX_DWORDS], &s_xf[i]);
+        } else {
+            static const uint8_t reads[7] = {0, 3, 4, 9, 10, 11, 12};
+            FetchPlan plan[7];
+            float in[NV2A_VSH_INPUTS][4];
+            uint32_t k;
+            for (k = 0; k < 7; k++) fetch_plan(&s_gpu.attr[reads[k]], &plan[k]);
+            for (i = 0; i < n; i++) {
+                for (k = 0; k < 7; k++) fetch_planned(&plan[k], s_gpu.idx[i], in[reads[k]]);
+                nv2a_vsh_pass_run(pass, (const float (*)[4])in, &s_xf[i]);
+            }
+        }
+        s_hw_stat_verts += n; s_hw_stat_pass++;
+        if (t0.QuadPart) { QueryPerformanceCounter(&t1); s_hw_stat_vsh_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart); }
+    } else
     /* RE-SoT: run the program once per distinct vertex of the batch. An
      * indexed list names each vertex several times (about five, on this
      * title's meshes), and the interpreter was the executor's largest cost. */
@@ -2646,7 +2782,8 @@ static void raster_batch_program(void)
         static uint32_t upos[NV_MAX_INDICES];
         uint32_t nu = 0;
         LARGE_INTEGER t0, t1;
-        QueryPerformanceCounter(&t0);
+        t0.QuadPart = 0;
+        if (NG_TIMING) QueryPerformanceCounter(&t0);     /* reT2T: two clock reads a draw for a figure of the log */
         if (++batch_id == 0) {
             memset(stamp, 0, sizeof stamp);
             batch_id = 1;
@@ -2665,12 +2802,11 @@ static void raster_batch_program(void)
             if (first[s_gpu.idx[i]] != i)
                 s_xf[i] = s_xf[first[s_gpu.idx[i]]];
         s_hw_stat_verts += nu;
-        QueryPerformanceCounter(&t1);
-        s_hw_stat_vsh_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart);
+        if (t0.QuadPart) { QueryPerformanceCounter(&t1); s_hw_stat_vsh_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart); }
     }
     s_gpu.batches_program++;
     s_gpu.verts_program += n;
-    if (s_gpu.blend_enable) {
+    if (s_tex_record && s_gpu.blend_enable) {   /* reT2T: this list and the formats below are the report's (RESOT_PB_REPORT=1) */
         uint32_t pair = s_gpu.blend_sfactor << 16 | (s_gpu.blend_dfactor & 0xFFFF);
         int j;
         for (j = 0; j < s_gpu.blend_npairs && s_gpu.blend_pairs[j] != pair; j++)
@@ -2716,7 +2852,7 @@ static void raster_batch_program(void)
                         s_xf[i].pos[3]);
         }
     }
-    for (i = 0; i < NV2A_VSH_INPUTS; i++) {
+    for (i = 0; s_tex_record && i < NV2A_VSH_INPUTS; i++) {     /* reT2T: ~170 steps a draw */
         const VertexAttr *at = &s_gpu.attr[i];
         uint32_t f = at->type | (at->size << 4) | (i << 8), j;
         if (!at->size || !at->stride)
@@ -2872,9 +3008,40 @@ static void raster_batch(void)
  * blend and depth state, and how many pixels it actually wrote. "The frame
  * is black" has many causes and this is what tells them apart. */
 
+/* reT2T: the test command "!trace N": N frames in a row; a run of draws with more
+ * than 8 indices (the world) is one line, so what remains are clears and the
+ * full-screen passes. */
+volatile int g_ret2t_trace;
+static uint32_t s_ftrace_run[4];   /* draws, their surface, colour mask, format */
+static void ftrace_run_end(void)
+{
+    if (s_ftrace_run[0])
+        fprintf(stderr, "[FTRACE] ... %u larger draws into %08X, cmask %08X sfmt %X\n",
+                s_ftrace_run[0], s_ftrace_run[1], s_ftrace_run[2], s_ftrace_run[3]);
+    s_ftrace_run[0] = 0;
+}
+static int ftrace_skip(void)
+{
+    /* kept: no depth test and a linear 32-bit texture (a picture drawn before), or alpha written alone */
+    if (s_ftrace_small && (s_gpu.idx_count > 8 || ((s_gpu.depth_test || s_gpu.texs[0].color != 0x12) && s_gpu.color_mask != 0x01000000u))) {
+        if (s_ftrace_run[0] && (s_ftrace_run[1] != s_gpu.color_offset || s_ftrace_run[2] != s_gpu.color_mask)) ftrace_run_end();
+        s_ftrace_run[0]++; s_ftrace_run[1] = s_gpu.color_offset; s_ftrace_run[2] = s_gpu.color_mask; s_ftrace_run[3] = s_gpu.format;
+        return 1;
+    }
+    ftrace_run_end();
+    return 0;
+}
 static void frame_trace_flip(void)
 {
     static const char *flag = (const char *)-1;
+    static int left;
+    if (g_ret2t_trace) { left = g_ret2t_trace; g_ret2t_trace = 0; }
+    if (left || s_ftrace_small) {
+        ftrace_run_end();
+        s_ftrace_small = left > 0; s_ftrace = left > 0 ? 2 : 0;
+        if (left > 0) { left--; fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips); }
+        return;
+    }
     if (flag == (const char *)-1)
         flag = getenv("RECOMP_FRAME_TRACE");
     if (!flag)
@@ -2901,6 +3068,10 @@ static void frame_trace_flip(void)
         fclose(f);
         s_ftrace = 2;
         fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips);
+#if defined(__SWITCH__) && defined(REWW_RUNTIME) && REWW_RUNTIME
+        /* reWW: capture the traced frame's picture too (shots/burst-N-K.bmp). */
+        { extern volatile int g_resot_dump_request; g_resot_dump_request = 1; }
+#endif
         /* RE-SoT: snapshot prior state once; later raw uploads reconstruct
          * exact matrices even if a constant is not written in this frame. */
         if (getenv("RECOMP_FRAME_TRACE_METHODS")) {
@@ -2974,11 +3145,59 @@ static void draw_primitive(void)
 
 static void draw_primitive_body(void)
 {
+    {   /* reT2T: a test, nv2a_direct.inc */
+        extern int g_nv2a_vertex_watch; extern void nv2a_vertex_watch_executor(uint32_t, uint32_t);
+        if (__builtin_expect(g_nv2a_vertex_watch > 0, 0) && s_gpu.attr[0].stride == 36u && s_gpu.idx_count)
+            nv2a_vertex_watch_executor(s_gpu.attr[0].offset + s_gpu.idx[0] * 36u, s_gpu.idx_count);
+    }
     float v[4];
     uint32_t i;
 
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    {   /* reWW test switch for the white screen on attacks: RESOT_WW_ALPHA_TEST=1
+         * skips the blur drawn by destination alpha (blend 0x304/0x305), =2 the
+         * draws that write alpha only (the sword trail's mask). */
+        static int test = -1;
+        if (test < 0) { const char *e = getenv("RESOT_WW_ALPHA_TEST"); test = e ? atoi(e) : 0; }
+        if (test == 1 && s_gpu.blend_enable && s_gpu.blend_sfactor == 0x304 && s_gpu.blend_dfactor == 0x305)
+            return;
+        if (test == 2 && (s_gpu.color_mask & 0x01010101u) == 0x01000000u)
+            return;
+        /* =3: the additive (ONE/ONE) 64x64 sprites with no depth test that only
+         * the white frames had (ftrace1 t02/t03: 80D20000, 80D21000, 30 vertices). */
+        if ((test == 3 || test == 4) && s_gpu.blend_enable && s_gpu.blend_sfactor == 1 && s_gpu.blend_dfactor == 1 &&
+            !s_gpu.depth_test && s_gpu.texs[0].width == 64 && s_gpu.texs[0].height == 64) {
+            static unsigned told;
+            if (told < 48) {   /* =4 draws them and logs what the vertex program makes of them */
+                int ok; uint32_t key = nv2a_vsh_program_key(&ok);
+                told++;
+                fprintf(stderr, "[WW-GLOW] tex %08X n %u prim %u program %08X gpu %d; attr0 t%u s%u st%u @%08X, attr3 t%u s%u st%u @%08X\n",
+                        s_gpu.texs[0].offset, s_gpu.idx_count, s_gpu.prim, key, ok,
+                        s_gpu.attr[0].type, s_gpu.attr[0].size, s_gpu.attr[0].stride, s_gpu.attr[0].offset,
+                        s_gpu.attr[3].type, s_gpu.attr[3].size, s_gpu.attr[3].stride, s_gpu.attr[3].offset);
+                for (unsigned j = 0; j < 4 && j < s_gpu.idx_count; j++) {
+                    float in[NV2A_VSH_INPUTS][4]; Nv2aVshOutput out;
+                    for (unsigned a = 0; a < NV2A_VSH_INPUTS; a++) fetch_attr(&s_gpu.attr[a], s_gpu.idx[j], in[a]);
+                    if (nv2a_vsh_run((const float (*)[4])in, &out))
+                        fprintf(stderr, "[WW-GLOW]  v%u in0 %g,%g,%g,%g in3 %g,%g,%g,%g -> pos %g,%g,%g,%g d0 %g,%g,%g,%g\n", j,
+                                in[0][0], in[0][1], in[0][2], in[0][3], in[3][0], in[3][1], in[3][2], in[3][3],
+                                out.pos[0], out.pos[1], out.pos[2], out.pos[3], out.d0[0], out.d0[1], out.d0[2], out.d0[3]);
+                }
+            }
+            if (test == 3) return;
+        }
+        /* =5: the bloom add (ONE/ONE, an 80x60 glow level over the scene);
+         * =6: the final colour pass that samples its own target (feedback). */
+        if (test == 5 && s_gpu.blend_enable && s_gpu.blend_sfactor == 1 && s_gpu.blend_dfactor == 1 &&
+            !s_gpu.depth_test && s_gpu.texs[0].width == 80 && s_gpu.texs[0].height == 60)
+            return;
+        if (test == 6 && s_gpu.texs[0].valid &&
+            (s_gpu.texs[0].offset & 0x0FFFFFFFu) == (s_gpu.color_offset & 0x0FFFFFFFu))
+            return;
+    }
+#endif
     s_gpu.draws++;
     /* RE-SoT: a progress line for the software rasteriser, where 200 draws
      * take seconds. On the hardware path it was two or three writes a frame
@@ -2990,7 +3209,8 @@ static void draw_primitive_body(void)
     /* How many batches carry coordinates at all, and what range they span.
      * A pipeline that decodes perfectly and draws nothing is indistinguishable
      * from one that never ran, unless the vertices themselves are measured. */
-    {
+    /* reT2T: not with a GPU: the report is all that uses it, and it waited for the mesh's first bytes at every draw. */
+    if (!hw_active()) {
         float p[4];
         if (fetch_attr(&s_gpu.attr[0], s_gpu.idx[0], p)) {
             if (p[0] != 0.0f || p[1] != 0.0f || p[2] != 0.0f) {
@@ -3007,10 +3227,10 @@ static void draw_primitive_body(void)
         uint32_t t0 = s_gpu.tris_drawn;
         uint64_t p0 = s_gpu.pixels;
         raster_batch();
-        if (s_ftrace == 2) {
+        if (s_ftrace == 2 && !ftrace_skip()) {
             fprintf(stderr, "[FTRACE] %s prim %u n %u surf %08X %ux%u+%u+%u"
                     " pitch %u | tex %s %08X %ux%u fmt %02X | blend %u %X/%X"
-                    " eq %X | z test %u func %X mask %u | tris %u px %llu\n",
+                    " eq %X | z test %u func %X mask %u | cmask %08X sfmt %X | tris %u px %llu\n",
                     (s_gpu.xf_mode & 3) == 2 ? "PRG" : "FIX", s_gpu.prim,
                     s_gpu.idx_count, s_gpu.color_offset, s_gpu.clip_w,
                     s_gpu.clip_h, s_gpu.clip_x, s_gpu.clip_y, s_gpu.pitch,
@@ -3019,6 +3239,7 @@ static void draw_primitive_body(void)
                     s_gpu.blend_enable, s_gpu.blend_sfactor,
                     s_gpu.blend_dfactor, s_gpu.blend_equation,
                     s_gpu.depth_test, s_gpu.depth_func, s_gpu.depth_mask,
+                    s_gpu.color_mask, s_gpu.format,
                     s_gpu.tris_drawn - t0,
                     (unsigned long long)(s_gpu.pixels - p0));
             if ((s_gpu.xf_mode & 3) == 2)
@@ -3045,7 +3266,7 @@ static void draw_primitive_body(void)
                             s_gpu.rc.color_ocw[st], s_gpu.rc.alpha_ocw[st],
                             s_gpu.rc.factor0[st], s_gpu.rc.factor1[st], 10);
             }
-            if ((s_gpu.xf_mode & 3) == 2) {
+            if ((s_gpu.xf_mode & 3) == 2 && !s_ftrace_small) {
                 uint32_t r;
                 for (r = 112; r < 116; r++) {
                     const float *c = nv2a_vsh_constant(r);
@@ -3194,7 +3415,8 @@ static void draw_inline_array(void)
             s_gpu.attr[a].stride = vsize;
 
     for (i = 0; i < count; i++)
-        s_gpu.idx[i] = (uint16_t)i;
+        s_gpu.idx_buf[i] = (uint16_t)i;
+    s_gpu.idx = s_gpu.idx_buf;
     s_gpu.idx_count = count;
 
     s_gpu.inline_active = 1;
@@ -3243,14 +3465,15 @@ static void draw_immediate(void)
     }
 
     for (i = 0; i < s_gpu.imm_count && i < NV_MAX_INDICES; i++)
-        s_gpu.idx[i] = (uint16_t)i;
+        s_gpu.idx_buf[i] = (uint16_t)i;
+    s_gpu.idx = s_gpu.idx_buf;
     s_gpu.idx_count = i;
 
     /* fetch_attr bounds-checks against inline_count dwords. */
     s_gpu.inline_count = s_gpu.imm_count * IMM_VERTEX_DWORDS;
-    s_gpu.inline_active = 1;
+    s_gpu.inline_active = s_imm_layout = 1;
     draw_primitive();
-    s_gpu.inline_active = 0;
+    s_gpu.inline_active = s_imm_layout = 0;
 
     memcpy(s_gpu.attr, saved, sizeof saved);
     s_gpu.idx_count = 0;
@@ -3428,9 +3651,16 @@ static void tex_stage_method(uint32_t method, uint32_t param)
     case 0x1B24: /* RE-SoT: preserve the guest border for projected light maps. */
         t->border_color = param;
         break;
+    case 0x1B28: case 0x1B2C: case 0x1B30: case 0x1B34: /* reT2T */
+        t->bump[(reg - 0x1B28) / 4] = param;
+        break;
     default:
         break;
     }
+#if defined(__SWITCH__)
+    /* reT2T: only the offset, the format, the pitch and the size say whether there is a picture */
+    if (reg == NV097_SET_TEXTURE_OFFSET || reg == NV097_SET_TEXTURE_FORMAT || reg == NV097_SET_TEXTURE_CONTROL1 || reg == NV097_SET_TEXTURE_IMAGE_RECT)
+#endif
     tex_update_valid(t);
     if (stage == 0)
         record_tex_reg(method, param);
@@ -3440,20 +3670,19 @@ static void tex_stage_method(uint32_t method, uint32_t param)
 #include "nv2a_pb_payload.inc"
 #include "nv2a_direct.inc" /* RE-SoT: mesh replays recognised before the ring. */
 
+static int s_exec_inited;
+static void exec_init(void)
+{
+    s_exec_inited = 1;
+    s_gpu.color_mask = 0x01010101u;           /* all channels, as reset */
+    for (int i = 0; i < NV_VERTEX_ATTRS; i++) s_gpu.imm_attr[i][3] = 1.0f;
+    s_gpu.min_x = s_gpu.min_y = 1e30f;
+    s_gpu.max_x = s_gpu.max_y = -1e30f;
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
-    static int inited;
-    if (!inited) {
-        inited = 1;
-        s_gpu.color_mask = 0x01010101u;           /* all channels, as reset */
-        {
-            int i;
-            for (i = 0; i < NV_VERTEX_ATTRS; i++)
-                s_gpu.imm_attr[i][3] = 1.0f;
-        }
-        s_gpu.min_x = s_gpu.min_y = 1e30f;
-        s_gpu.max_x = s_gpu.max_y = -1e30f;
-    }
+    if (!s_exec_inited) exec_init();
     /* Bring-up: the first parameters each surface method carries. A wrong
      * pitch or clip is indistinguishable from a method never arriving unless
      * the values are visible. Cached: this runs for every method, and an
@@ -3497,6 +3726,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         return;
     }
     if (subch != 0) {                      /* 3D class lives on subchannel 0 */
+        {   /* reWW diag: RESOT_GLOW_LOG=3 lists these in its per-frame glow events. */
+            extern void reww_glowev_2d(uint32_t, uint32_t, uint32_t) __attribute__((weak));
+            if (reww_glowev_2d) reww_glowev_2d(subch, method, param);
+        }
         note_unhandled(method, param);
         return;
     }
@@ -3514,6 +3747,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         break;
     case NV097_SET_SURFACE_PITCH:
         s_gpu.pitch = param & 0xFFFF;      /* colour pitch; zeta is the top half */
+        s_gpu.zeta_pitch = param >> 16;
         break;
     case NV097_SET_SURFACE_COLOR_OFFSET:
         if (s_ftrace == 2)
@@ -3543,6 +3777,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.rc_seen = 1;
         break;
     case 0x1E70: s_gpu.rc.stage_program = param; break;
+    case 0x1E74: s_gpu.rc.dot_mapping = param; break;   /* reT2T */
+    case 0x1E78: s_gpu.rc.stage_input = param; break;
     case 0x17F8: s_gpu.clip_plane_mode = param; break;
 
     /* Alpha test and fog. */
@@ -3636,6 +3872,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE] clear %X surf %08X %ux%u colour %08X%c",
                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                     s_gpu.clear_color, 10);
+        {   /* reT2T: RESOT_TEST_CLEAR=1 paints the empty background of the big pictures pink: holes in the scenery show at once (black alone could also be an unlit wall). */
+            static int pink = -1;
+            if (pink < 0) { const char *e = getenv("RESOT_TEST_CLEAR"); pink = e && e[0] == '1'; }
+            if (pink && (param & 0x70) && s_gpu.clip_w >= 512) s_gpu.clear_color = 0xFFFF00FFu;
+        }
         if (hw_active()) {                        /* RE-SoT */
             hw_clear(param);
             break;
@@ -3696,6 +3937,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
     case NV097_RESOT_DIRECT_IMMEDIATE:
         direct_execute_immediate(param);
+        break;
+
+    case NV097_RESOT_DIRECT_LIST:                 /* reT2T: nv2a_direct.h */
+        direct_execute_list(param);
         break;
 
     case NV097_RESOT_DIRECT_BEGIN:
@@ -3841,7 +4086,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         if (!s_gpu.prim)
             break;
         for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++)
-            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(start + i);
+            s_gpu.idx_buf[s_gpu.idx_count++] = (uint16_t)(start + i);
         if (i < count)
             note_index_overflow();
         break;
@@ -3850,8 +4095,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case NV097_ARRAY_ELEMENT16:
         /* Two 16-bit indices per parameter word. */
         if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
-            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
-            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
+            s_gpu.idx_buf[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
+            s_gpu.idx_buf[s_gpu.idx_count++] = (uint16_t)(param >> 16);
         } else if (s_gpu.prim) {
             note_index_overflow();
         }
@@ -3864,7 +4109,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * demo), so every strip with an odd index count lost its last
          * triangle -- the holes in the characters' meshes. */
         if (s_gpu.prim && s_gpu.idx_count < NV_MAX_INDICES)
-            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
+            s_gpu.idx_buf[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
         else if (s_gpu.prim)
             note_index_overflow();
         break;
@@ -3996,6 +4241,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case 0x0354: s_gpu.depth_func = param; break; /* DEPTH_FUNC */
     case 0x035C: s_gpu.depth_mask = param; break; /* DEPTH_MASK */
     case 0x0338: s_gpu.poly_fill = param; break;  /* POLY_OFFSET_FILL_ENABLE */
+    case 0x1E6C: s_gpu.shadow_func = param; break; /* reT2T: SET_SHADOW_COMPARE_FUNC */
+    case 0x032C: s_gpu.st_test = param; break;    /* reT2T: STENCIL_TEST_ENABLE and its state (ng_draw_state) */
+    case 0x0360: case 0x0364: case 0x0368: case 0x036C: case 0x0370: case 0x0374: case 0x0378:
+        s_gpu.st[(method - 0x0360) / 4] = param; break;
     case 0x0384: memcpy(&s_gpu.poly_scale, &param, 4); break; /* POLYGON_OFFSET_SCALE_FACTOR */
     case 0x0388: memcpy(&s_gpu.poly_bias, &param, 4); break;  /* POLYGON_OFFSET_BIAS */
     case 0x0214: s_gpu.zeta_offset = param; break;/* SURFACE_ZETA_OFFSET */
@@ -4084,6 +4333,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             a->type   =  param        & 0x0F;
             a->size   = (param >> 4)  & 0x0F;
             a->stride = (param >> 8)  & 0xFF;
+            s_attr_formats_set = 0;
         } else if (!imm_vertex_method(method, param)
                    && !hw_method(method, param)) {   /* RE-SoT: cull, clear rect */
             note_unhandled(method, param);
@@ -4393,4 +4643,79 @@ void nv2a_pb_exec_report(void)
         }
     }
     }    fflush(stderr);
+}
+
+/* reT2T: the walk's quick road (pb_scan_to). The title's own D3D is replaced by direct_hooks.c, which sends nearly everything as "one
+ * method, one word": 8,000 to 25,000 of them a frame, most a plain register write. Each went through the walk's checks and then through
+ * nv2a_pb_exec_method, which saves and restores a dozen registers for its large cases (77 instructions a call on average).
+ * Here a register write is a table look-up and a store, and the frequent tokens are called directly; the rest still goes to
+ * nv2a_pb_exec_method. Returns the words used: it stops at the first word that is anything else (jumps, calls, longer packets, other
+ * subchannels), which the walk handles as before. RESOT_PB_PAIRS=0 turns it off. */
+static uint32_t s_plain_reg[0x2000 / 4];      /* byte offset in s_gpu, 0 = not a plain register */
+static int s_pairs_on;
+__attribute__((constructor)) static void plain_reg_fill(void)
+{
+    const char *e = getenv("RESOT_PB_PAIRS");
+    s_pairs_on = !(e && *e == '0') && !getenv("RECOMP_PB_EXEC_VERBOSE");
+#define PLAIN(method, field) do { _Static_assert(sizeof s_gpu.field == 4, "one word"); \
+        s_plain_reg[(method) / 4] = (uint32_t)((const char *)&s_gpu.field - (const char *)&s_gpu); } while (0)
+    PLAIN(0x0300, alpha_test);   PLAIN(0x033C, alpha_func);   PLAIN(0x0340, alpha_ref);
+    PLAIN(NV097_SET_BLEND_ENABLE, blend_enable); PLAIN(NV097_SET_BLEND_FUNC_SFACTOR, blend_sfactor);
+    PLAIN(NV097_SET_BLEND_FUNC_DFACTOR, blend_dfactor); PLAIN(NV097_SET_BLEND_EQUATION, blend_equation);
+    PLAIN(0x030C, depth_test);   PLAIN(0x0354, depth_func);   PLAIN(0x035C, depth_mask);
+    PLAIN(0x0358, color_mask);   PLAIN(0x0338, poly_fill);    PLAIN(0x0384, poly_scale);   PLAIN(0x0388, poly_bias);
+    PLAIN(NV097_RESOT_DIRECT_FOG_COLOR, fog_color);   PLAIN(NV097_RESOT_DIRECT_DEPTH_TEST, depth_test);
+    PLAIN(NV097_RESOT_DIRECT_STAGES, rc.stage_program); PLAIN(NV097_RESOT_DIRECT_COLOR, color_offset);
+    PLAIN(NV097_RESOT_DIRECT_FORMAT, format);
+#undef PLAIN
+}
+uint32_t nv2a_pb_exec_pairs(const uint32_t *w, uint32_t words, uint32_t va)
+{
+    typedef uint32_t __attribute__((may_alias)) word_t;
+    extern uint32_t g_pb_param_va;
+    extern int nv2a_pb_stream_lost(void);
+    uint32_t n = 0;
+    if (!s_pairs_on || s_ftrace == 2) return 0;
+    if (!s_exec_inited) exec_init();
+    while (n + 2 <= words) {
+        const uint32_t h = w[n], p = w[n + 1], m = h & 0x1FFCu;
+        if ((h & 0xBFFFE003u) != 0x00040000u) break;
+        n += 2;
+        __builtin_prefetch(w + n + 32);       /* the ring itself is read once a frame: always cold */
+        s_ring_left = words - n;
+        ahead_run(2);
+        const uint32_t at = s_plain_reg[m >> 2];
+        if (at) { *(word_t *)((char *)&s_gpu + at) = p; continue; }
+        if (m >= NV_TEX_FIRST && m <= NV_TEX_LAST) { tex_stage_method(m, p); continue; }
+        switch (m) {
+        case NV097_RESOT_DIRECT_FACTOR:
+            for (int i = 0; i < 8; i++) s_gpu.rc.factor0[i] = s_gpu.rc.factor1[i] = p;
+            continue;
+        case NV097_RESOT_DIRECT_FINAL: s_gpu.rc.final0 = p; s_gpu.rc.final1 = 0x1C80u; continue;
+        case NV097_RESOT_DIRECT_CULL:  s_hw.cull_enable = p & 1u; if (p >> 16) s_hw.cull_face = p >> 16; continue;
+        case NV097_RESOT_DIRECT_START: nv2a_vsh_set_start_slot(p); continue;
+        case NV097_RESOT_DIRECT_MODE:
+            s_gpu.xf_mode = (p >> 8) & 0xFFFFu;
+            if (p >> 31) nv2a_vsh_set_cxt_write(p & 1u);
+            continue;
+        case NV097_RESOT_DIRECT_BEGIN: s_gpu.prim = p; s_gpu.idx_count = s_gpu.inline_count = s_gpu.imm_count = 0; continue;
+        default: break;
+        }
+        g_pb_param_va = va + n * 4 - 4;       /* direct_slot_ready may read the word again */
+        switch (m) {
+        case NV097_RESOT_DIRECT_CONSTANTS:      direct_execute_constants(p); break;
+        case NV097_RESOT_DIRECT_PROGRAM:        direct_execute_program(p); break;
+        case NV097_RESOT_DIRECT_RUN:            direct_execute(p); break;
+        case NV097_RESOT_DIRECT_LIST:           direct_execute_list(p); break;
+        case NV097_RESOT_DIRECT_VERTEX_STATE:   direct_execute_vertex_state(p); break;
+        case NV097_RESOT_DIRECT_FOG:            direct_execute_fog(p); break;
+        case NV097_RESOT_DIRECT_FIXED_COMBINER: direct_execute_fixed_combiner(p); break;
+        case NV097_RESOT_DIRECT_TEXTURE:        direct_execute_texture(p); break;
+        case NV097_RESOT_DIRECT_COMBINER:       direct_execute_combiner(p); break;
+        default:                                nv2a_pb_exec_method(0, m, p); break;
+        }
+        g_pb_param_va = 0;
+        if (nv2a_pb_stream_lost()) break;
+    }
+    return n;
 }

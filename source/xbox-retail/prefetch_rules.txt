@@ -1,0 +1,7 @@
+# rePOP memory look-ahead rules (port/switch/tools/localize_regs.py --prefetch-rules).
+# From reT2T's file (rule kinds after Chansey's renut_nx_ultimate_base memory predictor), only where Sands of Time has the same loop (devdata/tools/sot/fuzzy.py -s).
+# Format: function, loop label, C code run at that label each pass. PF(a): prefetch guest address a (never faults). PK(a): read a guest word only inside
+# mapped RAM (else 0). Arrays: 16 / 8 / 4 entries ahead for 1 / 2 / 3 steps deep. NOT measured on a console for this game yet.
+
+# sub_000E8950 (T2T sub_000E6D90): the objects with an animation; entries of 8 bytes at [ebp+0xE4], item +4 (bit 18), +0x18 -> +0x2E, +0x14 -> +8 -> +4.
+sub_000E8950 loc_000E8985 uint32_t pf_b = PK(ebp + 0xE4u) + ebx * 8u, pf_d = PK(pf_b + 128u); PF(pf_b + 192u); PF(pf_d); PF(pf_d + 0x1Fu); pf_d = PK(pf_b + 64u); if (PK(pf_d + 4u) & 0x40000u) { PF(PK(pf_d + 0x18u) + 0x2Eu); PF(PK(pf_d + 0x14u) + 8u); } pf_d = PK(pf_b + 32u); if (PK(pf_d + 4u) & 0x40000u) PF(PK(PK(pf_d + 0x14u) + 8u) + 4u);

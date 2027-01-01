@@ -1628,14 +1628,14 @@ VOID GetLocalTime(LPSYSTEMTIME st)
     fill_systemtime(st, &tm, ts.tv_nsec);
 }
 
-/* RE-SoT (2026-12-23, from reWW clock33): the monotonic clock, counted from the
- * start of the program (plus 100 s, like a console that has been on for a moment)
- * instead of from whatever the system uses. On the Switch CLOCK_MONOTONIC is the
- * date (seconds since 1970), so GetTickCount began at a random place and wrapped
- * once every 49.7 days of calendar time, and code that scales the counter
- * overflowed at fixed moments of the day (reWW console run 20: the sound thread
- * waited forever). RESOT_TEST_CLOCK_WRAP=N (test): starts so that
- * counter * 1000000 passes 2^63 N seconds in, which is what happened there. */
+/* reWW: the monotonic clock, counted from the start of the program (plus 100 s, like
+ * a console that has been on for a moment) instead of from whatever the system uses.
+ * On the Switch CLOCK_MONOTONIC is the date (seconds since 1970), so GetTickCount
+ * began at a random place and wrapped once every 49.7 days of calendar time, and
+ * code that scales the counter overflowed at fixed moments of the day (console run
+ * 20: the sound thread waited forever from 2026-12-19 11:55:26 UTC on).
+ * RESOT_TEST_CLOCK_WRAP=N (test): starts so that counter * 1000000 passes 2^63
+ * N seconds in, which is what happened there. */
 static void mono_now(struct timespec *ts)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;

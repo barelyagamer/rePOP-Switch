@@ -126,8 +126,15 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
      * (kernel_bridge.c, MmGetPhysicalAddress): unambiguous, so first. */
     if (a >= XBOX_APU_HEAP_ALIAS && a < XBOX_APU_HEAP_ALIAS + 0x04000000u)
         return g_apu_ram_ptr + (a - XBOX_APU_HEAP_ALIAS);
+#if !defined(REWW_RUNTIME) || !REWW_RUNTIME
     if (a >= g_xbox_image_lo && a < g_xbox_image_hi)
         return g_apu_ram_ptr + a;
+#endif
+    /* RE-WW: physical sample pages can numerically overlap the XBE image.
+     * WW CINE0100 voice 70 uses SGE physical 006A9000, backed by guest
+     * 806A9000. Choosing low image RAM here reads unrelated game bytes as
+     * PCM. DirectSound's ordinary RAM already has explicit HEAP_ALIAS/DMA
+     * addresses above; raw allocated physical pages belong to this arena. */
     if (a < xbox_ContiguousAllocatedBytes())
         return g_apu_ram_ptr + 0x80000000u + a;
     return g_apu_ram_ptr + (a & 0x03FFFFFFu);
@@ -178,7 +185,9 @@ extern void xbox_IrqlLeaveInterrupt(int saved);
 #else
 #  define APU_TLS __thread
 #endif
+#ifndef RESOT_REGS_PINNED
 extern APU_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
+#endif
 extern APU_TLS uint32_t g_fs_base;
 
 /* RE-SoT: called by the demo's 0x002E9F30 / 0x002E9F52 entry hooks. The
@@ -686,9 +695,8 @@ static void throttle(MCPXAPUState *d)
         now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
         int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
         if (remaining_ms > 1000) {
-            /* RE-SoT (2026-12-23, from reWW clock33): never more than a few blocks
-             * ahead, so the clock jumped back: start the pacing again from here
-             * instead of waiting for the old time. */
+            /* reWW: never more than a few blocks ahead, so the clock jumped back: start
+             * the pacing again from here instead of waiting for the old time. */
             fprintf(stderr, "[APU] the clock went back %lld ms: pacing restarted\n", (long long)remaining_ms);
             d->next_frame_time_us = now_us;
             break;
@@ -744,7 +752,15 @@ static void se_frame(MCPXAPUState *d)
  * APU frame thread (background processing)
  * ============================================================ */
 
+extern volatile LONG g_apu_writers; /* reWW */
+void apu_let_writers_in(MCPXAPUState *d);
+#ifdef RESOT_REGS_PINNED   /* reWW: saves x19..x26, sets the memory base (switch_prelude.h) */
+extern void * mcpx_apu_frame_thread(void *);
+RESOT_GUEST_THREAD(mcpx_apu_frame_thread, mcpx_apu_frame_thread_body);
+static __attribute__((used)) void *mcpx_apu_frame_thread_body(void *arg)
+#else
 static void *mcpx_apu_frame_thread(void *arg)
+#endif
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
     qemu_mutex_lock(&d->lock);
@@ -759,7 +775,7 @@ static void *mcpx_apu_frame_thread(void *arg)
             continue;
         }
 
-#if RESOT_RUNTIME_DEMO
+#if RESOT_RUNTIME_DEMO || defined(__SWITCH__)
         /* RE-SoT: DirectSound halts or traps the front end while it edits
          * the voice lists, and releases it within a few milliseconds. This
          * thread used to keep the clock running meanwhile and send the
@@ -769,8 +785,13 @@ static void *mcpx_apu_frame_thread(void *arg)
          * boundary (logs/apu-out.wav), heard as stutter. Like xemu's frame
          * thread, wait for the front end instead, still answering the
          * doorbell and the interrupt it needs to be released, and let
-         * throttle() make the frames up afterwards (APU_CATCH_UP_US). */
+         * throttle() make the frames up afterwards (APU_CATCH_UP_US).
+         * reT2T: here too: The Two Thrones' recordings had one whole block of digital
+         * zero every four to five minutes, in the middle of a sound (live33: at 241.6,
+         * 447.5, 653.9 s). At most 40 ms: a front end left halted for longer must not
+         * stop what else this thread sends out. */
         {
+            static int64_t held_since;
             int xcnt = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
                                 NV_PAPU_SECTL_XCNTMODE);
             uint32_t fe = qatomic_read(&d->regs[NV_PAPU_FECTL]);
@@ -778,6 +799,8 @@ static void *mcpx_apu_frame_thread(void *arg)
                 && (fe & (NV_PAPU_FECTL_FEMETHMODE_TRAPPED
                           | NV_PAPU_FECTL_FEMETHMODE_HALTED))) {
                 int64_t t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+                if (!held_since) held_since = t0;
+                if (t0 - held_since > 40000) goto held_long;
                 mcpx_apu_dsp_ack_poll(d);
                 if (d->set_irq) {
                     update_irq(d);
@@ -788,6 +811,8 @@ static void *mcpx_apu_frame_thread(void *arg)
                 s_apu_held_us += qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0;
                 continue;
             }
+            held_since = 0;
+        held_long: ;
         }
         /* Pace each block once, however often the front end held it. */
         if (d->ep_frame_div != s_apu_paced_div) {
@@ -848,6 +873,7 @@ static void *mcpx_apu_frame_thread(void *arg)
          * thread starved there indefinitely: Burnout 3 froze on its vehicle
          * select, blocked in voice_lock at raised IRQL, which in turn held
          * off every USB interrupt. */
+        if (g_apu_writers) apu_let_writers_in(d);   /* reWW: a waiting burst first */
         qemu_mutex_unlock(&d->lock);
         SwitchToThread();
         {
@@ -989,6 +1015,9 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
 uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size);
 void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size);
 
+uint32_t mcpx_apu_gp_read(uint32_t offset, unsigned size);      /* RE-T2T: apu_dsp.c */
+void mcpx_apu_gp_write(uint32_t offset, uint32_t value, unsigned size);
+
 /* Dispatch a VP-region access (offset 0x20000-0x2FFFF from APU base) */
 void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
                              unsigned int size, bool is_write)
@@ -1006,7 +1035,9 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
             mcpx_apu_write(d, addr, val, size);
         }
     }
-    /* GP (0x30000) and EP (0x50000) regions ignored for now */
+    else if (addr >= 0x30000 && addr < 0x34000 && is_write)    /* RE-T2T */
+        mcpx_apu_gp_write((uint32_t)addr - 0x30000u, (uint32_t)val, size);
+    /* the rest of GP (0x30000) and EP (0x50000) ignored for now */
 }
 
 /* ============================================================
@@ -1021,8 +1052,37 @@ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size)
         return mcpx_apu_vp_read(d, addr - 0x20000, size);
     } else if (addr < 0x20000) {
         return mcpx_apu_read(d, (hwaddr)addr, size);
+    } else if (addr >= 0x30000 && addr < 0x34000) {     /* RE-T2T: the sound DSP's own memory (apu_dsp.c) */
+        return mcpx_apu_gp_read((uint32_t)addr - 0x30000u, size);
     }
     return 0;
+}
+
+/* reWW: threads waiting to write a register; the voice scan steps aside between
+ * voices while any is (mcpx_apu_vp_frame). */
+volatile LONG g_apu_writers;
+volatile int64_t g_apu_last_write_us;   /* reWW: when the last write finished */
+
+/* reWW: the frame thread, holding d->lock once: let a waiting writer's whole
+ * burst of register writes through (DirectSound writes several per call) before
+ * taking the lock back -- until no write is waiting or has finished for 50 us. */
+void apu_let_writers_in(MCPXAPUState *d)
+{
+    /* At most 1 ms of standing aside per 256-sample block (5.3 ms of audio), so
+     * a long run of writes cannot starve the output; past it, only the plain
+     * hand-over (the waiting writer gets the lock once). */
+    static uint32_t budget_block = ~0u;
+    static int64_t budget_us;
+    int64_t start = qemu_clock_get_us(QEMU_CLOCK_REALTIME), now = start, limit;
+    if (budget_block != d->ep_frame_div / 8) { budget_block = d->ep_frame_div / 8; budget_us = 1000; }
+    limit = budget_us < 0 ? 0 : budget_us;
+    qemu_mutex_unlock(&d->lock);
+    while (limit && (g_apu_writers || now - g_apu_last_write_us < 50) && now - start < limit) {
+        SwitchToThread();
+        now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    }
+    budget_us -= now - start;
+    qemu_mutex_lock(&d->lock);
 }
 
 void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned int size)
@@ -1031,9 +1091,12 @@ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned 
     /* RE-SoT: serialize method/argument latching and FECTL acknowledgement
      * with the VP scan. voice_lock nests this recursive device mutex. The
      * guest ISR runs outside it, so its MMIO can take it normally. */
+    InterlockedIncrement(&g_apu_writers);
     qemu_mutex_lock(&d->lock);
+    InterlockedDecrement(&g_apu_writers);
     mcpx_apu_dispatch_mmio(d, (hwaddr)addr, val, size, true);
     qemu_mutex_unlock(&d->lock);
+    g_apu_last_write_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
 }
 
 /* ============================================================

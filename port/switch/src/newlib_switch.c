@@ -95,6 +95,7 @@ int __syscall_thread_detach(struct __pthread_t *t) { (void)t; return 0; }
 #include <sys/statvfs.h>
 #include <time.h>
 #include <switch.h>
+#include <stdlib.h>
 
 /* The two names the runtime asks for: the page (4 KB on Horizon) and the
  * cores an application may run on (0-2; the fourth belongs to the system). */
@@ -157,6 +158,25 @@ Handle g_resot_threads[64];
 const char *g_resot_thread_kind[64];
 volatile unsigned g_resot_thread_count;
 
+/* 1 when the process owns core 3 and RESOT_GUEST_CORE3=1 or RESOT_CORE3_AB=1. */
+volatile int g_resot_core3_on;
+int resot_nx_core3_allowed(void)
+{
+    static int allowed = -1;
+    if (allowed < 0) {
+        u64 pmask = 0;
+        const char *on = getenv("RESOT_GUEST_CORE3"), *ab = getenv("RESOT_CORE3_AB");
+        Result r = svcGetInfo(&pmask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+        int owns = R_SUCCEEDED(r) && (pmask & 0x8);
+        allowed = owns && ((on && *on == '1') || (ab && *ab == '1'));
+        g_resot_core3_on = allowed;
+        fprintf(stderr, "[THREAD] process core mask 0x%llX (0x%X): core 3 %s for the guest threads\n",
+                (unsigned long long)pmask, r, !owns ? "not ours" : allowed ? "shared" : "left alone");
+    }
+    return allowed;
+}
+unsigned resot_nx_core3_mask(void) { return resot_nx_core3_allowed() && g_resot_core3_on ? 0xF : 0x7; }
+
 void resot_nx_thread_spread(const char *who)
 {
     static volatile unsigned next;
@@ -174,6 +194,14 @@ void resot_nx_thread_spread(const char *who)
     int title = !strcmp(who, "title");
     s32 core = title ? 0 : 2;
     u32 mask = title ? 0x1 : 0x7;
+    /* reWW (after StevensND's NFSMW-Renut, renut_nx_ultimate_base port 758): the
+     * fourth core, normally the system's, for every thread but the title's: core 2
+     * stays preferred, and the kernel moves a waiting thread to core 3 when that
+     * core is free. Console run 9's fight: guest threads 1 (70-87%) and 2 (~30%)
+     * shared core 2 with the present thread, more than one core's worth.
+     * Only when the process owns core 3 (its mask is logged). RESOT_GUEST_CORE3=1
+     * on; RESOT_CORE3_AB=1 flips it every 5 s window (sdl_gpu_deko3d.cpp). */
+    if (!title && resot_nx_core3_mask() == 0xF) mask = 0xF;
     Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, mask);
     if (n < 24 || R_FAILED(rc))
         fprintf(stderr, "[THREAD] %s thread %u: ideal core %d, mask 0x%X (0x%X)\n", who, n, (int)core, (unsigned)mask, rc);
@@ -192,9 +220,29 @@ void resot_nx_thread_boost(const char *who)
     s32 prio = 0x2C;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)(prio - 1));
-    if (!strcmp(who, "nv2a-ack")) svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x2);   /* the executor: core 1 alone */
+    if (!strcmp(who, "nv2a-ack")) {
+        extern uintptr_t g_resot_exec_tp;
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x2);   /* the executor: core 1 alone */
+        g_resot_exec_tp = (uintptr_t)__builtin_thread_pointer();   /* reWW: RESOT_WAITWHO */
+    }
     fprintf(stderr, "[THREAD] %s: priority 0x%X -> 0x%X (0x%X)\n", who, (unsigned)prio,
             (unsigned)(prio - 1), rc);
+}
+
+/* reWW: the NV2A executor's encoder thread (nv2a_hw_native.inc): core 2, at the
+ * executor's priority, above the guest's threads there: its pieces are ~0.2 ms and the
+ * executor takes over any it has not started. */
+void resot_nx_thread_encoder(void)
+{
+    Result a = svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4), b = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);
+    fprintf(stderr, "[THREAD] encoder: core 2, priority 0x2B (0x%X 0x%X)\n", a, b);
+}
+
+/* reT2T: work nobody waits for (kernel_file.c, the filler file of a save): core 2, below every thread of the game. */
+void resot_nx_thread_behind(void)
+{
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
 }
 
 /* Host files the guest has open, by path, for sharing one descriptor between
@@ -345,3 +393,161 @@ void resot_memstat_report(void)
     }
 }
 #endif
+
+#ifdef RESOT_LOCKSTAT
+/* reWW (diag, -DRESOT_LOCKSTAT=ON): the title thread's blocked lock takes, by lock
+ * address and caller, every 10 s ([LOCKSUM]). Resolve callers and static locks
+ * with nm/reWW.map (offsets from the load address, as the profiler's). */
+extern int resot_is_title_thread(void);
+extern void __real_mutexLock(Mutex *m);
+extern void __real_rmutexLock(RMutex *m);
+#define LOCKSUM_SLOTS 64
+extern __thread uint32_t g_xbox_kernel_caller;
+static struct { uintptr_t lock, ret; u64 ticks; u32 n, kc; } s_locksum[LOCKSUM_SLOTS];
+static void locksum_add(const void *lock, uintptr_t ret, u64 ticks)
+{
+    extern char __start__[];
+    static u64 last, total;
+    static int busy;
+    unsigned i;
+    u64 now = armGetSystemTick();
+    uint32_t kc = g_xbox_kernel_caller;
+    for (i = 0; i < LOCKSUM_SLOTS; i++)
+        if (!s_locksum[i].n || (s_locksum[i].lock == (uintptr_t)lock && s_locksum[i].ret == ret && s_locksum[i].kc == kc)) break;
+    if (i < LOCKSUM_SLOTS) { s_locksum[i].lock = (uintptr_t)lock; s_locksum[i].ret = ret; s_locksum[i].ticks += ticks; s_locksum[i].n++; s_locksum[i].kc = kc; }
+    total += ticks;
+    if (!last) last = now;
+    if (now - last < armNsToTicks(10000000000ull) || busy) return;
+    busy = 1;
+    fprintf(stderr, "[LOCKSUM] over %.1f s: title blocked %.1f ms on locks\n",
+            armTicksToNs(now - last) / 1e9, armTicksToNs(total) / 1e6);
+    for (int k = 0; k < 10; k++) {
+        unsigned b = LOCKSUM_SLOTS;
+        for (i = 0; i < LOCKSUM_SLOTS; i++)
+            if (s_locksum[i].n && (b == LOCKSUM_SLOTS || s_locksum[i].ticks > s_locksum[b].ticks)) b = i;
+        if (b == LOCKSUM_SLOTS) break;
+        uintptr_t l = s_locksum[b].lock;
+        fprintf(stderr, "[LOCKSUM]   %8.2f ms %6u blocks  lock %#lx caller %#lx guest kernel caller %08X\n",
+                armTicksToNs(s_locksum[b].ticks) / 1e6, s_locksum[b].n, (unsigned long)l,
+                (unsigned long)s_locksum[b].ret, s_locksum[b].kc);
+        s_locksum[b].n = 0;
+    }
+    memset(s_locksum, 0, sizeof s_locksum);
+    total = 0; last = now;
+    busy = 0;
+}
+void __wrap_mutexLock(Mutex *m)
+{
+    if (!resot_is_title_thread()) { __real_mutexLock(m); return; }
+    if (mutexTryLock(m)) return;
+    u64 t0 = armGetSystemTick();
+    __real_mutexLock(m);
+    locksum_add(m, (uintptr_t)__builtin_return_address(0), armGetSystemTick() - t0);
+}
+void __wrap_rmutexLock(RMutex *m)
+{
+    if (!resot_is_title_thread()) { __real_rmutexLock(m); return; }
+    if (rmutexTryLock(m)) return;
+    u64 t0 = armGetSystemTick();
+    __real_rmutexLock(m);
+    locksum_add(m, (uintptr_t)__builtin_return_address(0), armGetSystemTick() - t0);
+}
+#endif
+
+/* reWW diag (2026-12-18): what the title thread waits for. Console run 13's heavy
+ * scenes: the title waited 8-17% of its time in svcWaitProcessWideKeyAtomic, and the
+ * guest-wait sums ([WAITSUM]) cover only ~16 ms of it per 10 s. RESOT_WAITWHO=1 times
+ * every condition-variable wait of the title thread and keys it by the first return
+ * addresses found on its stack (a scan: the lifted code keeps no frame chain); every
+ * 10 s the five longest are logged as offsets from main ([WAITWHO]). */
+extern Result __real_condvarWaitTimeout(CondVar *c, Mutex *m, u64 timeout);
+extern char __code_start[], __rodata_start[];
+extern int main(int, char **);
+#define WAITWHO_N 64
+#define WAITWHO_RA 8
+static struct { uintptr_t ra[WAITWHO_RA]; u64 ticks; u32 n; } s_waitwho_t[2][WAITWHO_N];
+uintptr_t g_resot_exec_tp;   /* the NV2A executor ("nv2a-ack"), set in resot_nx_thread_boost */
+Result __wrap_condvarWaitTimeout(CondVar *c, Mutex *m, u64 timeout)
+{
+    static int on;
+    static u64 windows[2];
+    if (!on) { const char *e = getenv("RESOT_WAITWHO"); on = e && *e == '1' ? 1 : 0; }
+    int who = on != 1 ? -1 : resot_is_title_thread() ? 0 :
+              g_resot_exec_tp && g_resot_exec_tp == (uintptr_t)__builtin_thread_pointer() ? 1 : -1;
+    if (who < 0) return __real_condvarWaitTimeout(c, m, timeout);
+    static uintptr_t stack_ends[2];
+    __typeof__(s_waitwho_t[0]) *const tab = &s_waitwho_t[who];
+#define s_waitwho (*tab)
+    uintptr_t ra[WAITWHO_RA] = {0};
+    {
+        const uintptr_t lo = (uintptr_t)__code_start, hi = (uintptr_t)__rodata_start;
+        const uintptr_t *sp = (const uintptr_t *)__builtin_frame_address(0);
+        uintptr_t stack_end = stack_ends[who];   /* this thread's stack mapping: the scan stays inside */
+        if (!stack_end) {
+            MemoryInfo mi; u32 pi;
+            stack_end = R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)sp)) ? (uintptr_t)(mi.addr + mi.size) : (uintptr_t)(sp + 64);
+            stack_ends[who] = stack_end;
+        }
+        int words = (int)((stack_end - (uintptr_t)sp) / sizeof *sp);
+        if (words > 2048) words = 2048;
+        int k = 0;
+        for (int i = 0; i < words && k < WAITWHO_RA; i++) {
+            uintptr_t v = sp[i];
+            if (v < lo + 4 || v >= hi || (v & 3)) continue;
+            u32 ins = *(const u32 *)(v - 4);
+            if ((ins & 0xFC000000u) != 0x94000000u && (ins & 0xFFFFFC1Fu) != 0xD63F0000u) continue;
+            int seen = 0;   /* stale copies of the same few library frames: once each */
+            for (int j = 0; j < k; j++) if (ra[j] == v) seen = 1;
+            if (!seen) ra[k++] = v;
+        }
+    }
+    u64 t0 = armGetSystemTick();
+    Result r = __real_condvarWaitTimeout(c, m, timeout);
+    u64 t1 = armGetSystemTick();
+    u32 h = 0;
+    for (int i = 0; i < WAITWHO_RA; i++) h = h * 31u + (u32)(ra[i] >> 2);
+    for (int p = 0; p < WAITWHO_N; p++) {
+        int s = (h + p) % WAITWHO_N;
+        if (!s_waitwho[s].n || !memcmp(s_waitwho[s].ra, ra, sizeof ra)) {
+            memcpy(s_waitwho[s].ra, ra, sizeof ra);
+            s_waitwho[s].ticks += t1 - t0; s_waitwho[s].n++;
+            break;
+        }
+    }
+    u64 *const window = &windows[who];
+    if (!*window) *window = t1;
+    if (t1 - *window >= armNsToTicks(10000000000ull)) {
+        u64 all = 0;
+        for (int s = 0; s < WAITWHO_N; s++) all += s_waitwho[s].ticks;
+        fprintf(stderr, "[WAITWHO] %s waited %.0f ms in 10 s (main at %p); longest:\n",
+                who ? "executor" : "title", armTicksToNs(all) / 1e6, (void *)main);
+        for (int top = 0; top < 5; top++) {
+            int best = -1;
+            for (int s = 0; s < WAITWHO_N; s++)
+                if (s_waitwho[s].n && (best < 0 || s_waitwho[s].ticks > s_waitwho[best].ticks)) best = s;
+            if (best < 0) break;
+            fprintf(stderr, "[WAITWHO]  %.0f ms, %u waits:", armTicksToNs(s_waitwho[best].ticks) / 1e6, s_waitwho[best].n);
+            for (int i = 0; i < WAITWHO_RA; i++)
+                if (s_waitwho[best].ra[i]) fprintf(stderr, " main%+ld", (long)(s_waitwho[best].ra[i] - (uintptr_t)main));
+            fprintf(stderr, "\n");
+            s_waitwho[best].n = 0; s_waitwho[best].ticks = 0;
+        }
+        memset(s_waitwho, 0, sizeof s_waitwho);
+        *window = t1;
+    }
+    return r;
+#undef s_waitwho
+}
+
+/* reT2T: minutes the console's own clock is ahead of UTC now (time zone and summer time from the system settings), for the
+ * dates the game shows beside its saves. RESOT_UTC_OFFSET=minutes answers something else (the emulator is set to UTC). */
+int resot_nx_utc_offset_minutes(void)
+{
+    const char *e = getenv("RESOT_UTC_OFFSET");
+    TimeCalendarTime t;
+    TimeCalendarAdditionalInfo info;
+    u64 now = 0;
+    if (e && *e) return atoi(e);
+    if (R_FAILED(timeGetCurrentTime(TimeType_Default, &now)) || R_FAILED(timeToCalendarTimeWithMyRule(now, &t, &info))) return 0;
+    return (int)(info.offset / 60);
+}

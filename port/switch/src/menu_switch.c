@@ -6,11 +6,11 @@
  *   FPS counter   On / Off           (the runtime's FPS panel, fb_present.c)
  *   Frame cap     30 / 60 FPS        (xbox_SetFrameLimit)
  *   Resolution    480p / 540p / 720p (internal rendering, options_android.c)
- *   Infinite health On / Off         (the Prince's health kept full,
- *                                     port/game/resot_cheats.h)
- *   Infinite sand On / Off           (the dagger's sand tanks kept full,
- *                                     port/game/resot_cheats.h)
+ *   Infinite health, Infinite sand   On / Off (target_hooks.c, cheats_frame)
+ *   Health bar    Original / Always  (target_hooks.c, bar_frame); not in the
+ *                 public version (cmake -DRESOT_PUBLIC=ON)
  * Values are kept in sdmc:/switch/rePOP/resot-options.ini.
+ * Minus and L together save a glitch report (input_switch.c, mark_report).
  * The menu is drawn as the runtime's topmost panel (top left of the screen)
  * with the built-in font (font_switch.c). */
 #include <stdint.h>
@@ -34,9 +34,15 @@ extern int  resot_game_infinite_health(void);
 extern void resot_nx_opt_set_infinite_health(int on);
 extern int  resot_game_infinite_sand(void);
 extern void resot_nx_opt_set_infinite_sand(int on);
+extern int  resot_game_bar_always(void);
+extern void resot_nx_opt_set_bar_always(int on);
 
+#if 1   /* rePOP: no health bar row */
 enum { ROW_FPS_COUNTER, ROW_FPS_CAP, ROW_RESOLUTION, ROW_HEALTH, ROW_SAND, ROWS };
-enum { PANEL_W = 470, PANEL_H = 236, ROW_Y = 44, ROW_STEP = 28, VALUE_X = 262 };
+#else
+enum { ROW_FPS_COUNTER, ROW_FPS_CAP, ROW_RESOLUTION, ROW_HEALTH, ROW_SAND, ROW_BAR, ROWS };
+#endif
+enum { PANEL_W = 470, PANEL_H = 44 + ROWS * 28 + 52, ROW_Y = 44, ROW_STEP = 28, VALUE_X = 262 };
 
 static volatile int s_open, s_row, s_dirty = 1;
 
@@ -92,6 +98,14 @@ static void menu_change(int dir)
         fprintf(stderr, "[MENU] infinite sand %s\n", on ? "on" : "off");
         break;
     }
+#if 0
+    case ROW_BAR: {
+        int on = !resot_game_bar_always();
+        resot_nx_opt_set_bar_always(on);
+        fprintf(stderr, "[MENU] health bar %s\n", on ? "always on the screen" : "as in the original");
+        break;
+    }
+#endif
     }
     s_dirty = 1;
 }
@@ -110,6 +124,17 @@ void resot_nx_menu_key(int key)
     s_dirty = 1;
 }
 
+/* A short line at the top left (Minus + L): from after_ms on, for for_ms. */
+static inline uint64_t SVC_TICK(void) { uint64_t t; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t)); return t; }
+static char s_note[40];
+static volatile uint64_t s_note_from, s_note_to;   /* ticks, 19.2 MHz */
+void resot_nx_note(const char *text, unsigned after_ms, unsigned for_ms)
+{
+    snprintf(s_note, sizeof s_note, "%s", text);
+    s_note_from = SVC_TICK() + after_ms * 19200ull;
+    s_note_to = s_note_from + for_ms * 19200ull;
+}
+
 static void fill(uint32_t *bits, int x, int y, int w, int h, uint32_t argb)
 {
     for (int j = y; j < y + h && j < PANEL_H; j++)
@@ -122,9 +147,25 @@ int resot_nx_menu_panel(const uint32_t **pixels, uint32_t *width, uint32_t *heig
 {
     static uint32_t bits[PANEL_W * PANEL_H];
     const uint32_t text = 0xFFEBEFF8u, dim = 0xFF9AA4B8u, value = 0xFFFFD27Fu;
+    if (!s_open && s_note_to) {
+        enum { NOTE_W = 300, NOTE_H = 40 };
+        static uint32_t note[NOTE_W * NOTE_H];
+        uint64_t t = SVC_TICK();
+        if (t >= s_note_to) s_note_to = 0;
+        else if (t >= s_note_from) {
+            for (int i = 0; i < NOTE_W * NOTE_H; i++) note[i] = 0xE8151C29u;
+            resot_host_draw_text(note, NOTE_W, NOTE_H, 14, 12, s_note, value);
+            *pixels = note; *width = NOTE_W; *height = NOTE_H;
+            return 1;
+        }
+    }
     if (!s_open) return 0;
     if (s_dirty) {
-        static const char *const names[ROWS] = {"FPS counter", "Frame cap", "Resolution", "Infinite health", "Infinite sand"};
+        static const char *const names[] = {"FPS counter", "Frame cap", "Resolution", "Infinite health", "Infinite sand",
+#if 0
+                                            "Health bar",
+#endif
+        };
         char v[32];
         s_dirty = 0;
         fill(bits, 0, 0, PANEL_W, PANEL_H, 0xE8151C29u);
@@ -139,7 +180,11 @@ int resot_nx_menu_panel(const uint32_t **pixels, uint32_t *width, uint32_t *heig
             case ROW_FPS_CAP: snprintf(v, sizeof v, "%d FPS", resot_nx_opt_fps_cap()); break;
             case ROW_RESOLUTION: snprintf(v, sizeof v, "%s", resot_nx_opt_resolution_name(resot_nx_opt_resolution())); break;
             case ROW_HEALTH: snprintf(v, sizeof v, "%s", resot_game_infinite_health() ? "On" : "Off"); break;
-            default: snprintf(v, sizeof v, "%s", resot_game_infinite_sand() ? "On" : "Off"); break;
+            case ROW_SAND: snprintf(v, sizeof v, "%s", resot_game_infinite_sand() ? "On" : "Off"); break;
+#if 0
+            case ROW_BAR: snprintf(v, sizeof v, "%s", resot_game_bar_always() ? "Always" : "Original"); break;
+#endif
+            default: v[0] = 0; break;
             }
             if (r == s_row) {
                 char sel[40];

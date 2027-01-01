@@ -15,7 +15,70 @@
 #define RESOT_PS_SPEC_WORDS 41 /* The SpecId ABI of tools/build-native-shaders.py (40 = RESOT_PS_FLAGS). */
 #define RESOT_PS_KEY_WORDS 41  /* Plus RESOT_PS_FLAGS, HLSL translation only. */
 #define RESOT_PS_FLAGS 40
-enum { RESOT_PS_BOUND=0, RESOT_PS_CUBE=4, RESOT_PS_ALPHA1=8, RESOT_PS_SHADOW=12, RESOT_PS_BORDER=16 };
+enum { RESOT_PS_BOUND=0, RESOT_PS_CUBE=4, RESOT_PS_ALPHA1=8, RESOT_PS_SHADOW=12, RESOT_PS_BORDER=16,
+       RESOT_PS_SUBRECT=20 /* reWW: stage_uv, misc.y bits 4-7 */,
+       REWW_PS_ALPHA_ONLY=24 /* reWW: the draw writes alpha alone (reww_ps_glsl.h) */,
+       REWW_PS_BORDER_UV=25 /* reWW: every bordered stage is bordered in u and v, and filtered */,
+       RESOT_PS_DEPTHCMP=26 /* reT2T: stages 0-3 compare with a shadow map (reww_ps_glsl.h alone draws it), misc.y bits 8-11 */,
+       REPOP_PS_PLAIN_Q=30 /* rePOP: every texture place's fourth part is 1 (ng_plain_flags): nothing to divide by */,
+       REPOP_PS_PLAIN_SCALE=31 /* rePOP: and every bound picture's scale is 1 */ };
+#define REPOP_PS_UNSEEN 0x2FFu /* rePOP: key[37]: no pixel whose alpha would be stored as 0 (ng_unseen) */
+/* reWW: the texture stages whose settings can reach a pixel. A stage the
+ * combiners never read (T0-T3 are registers 8-11 of every input byte), or whose
+ * mode samples nothing, still carried its border/cube/alpha/rectangle bits into
+ * the key: 233 compiled programs on the console, 67 distinct ones, each "new" one
+ * drawn by ps_main (50-60 ms GPU frames) until its identical program had compiled.
+ * Clears those bits, and the mode of a stage that is neither read nor a clip
+ * stage. Stage 0 with a mode also seeds R0's alpha (Q12.a), which matters only
+ * when something reads R0 (register 12, or a mux on its alpha) before a stage has
+ * written that alpha. */
+/* reT2T: the texture modes that read their coordinates (15 dependent AR, 16
+ * dependent GB) or a shift of them (6 bump environment) from the stage before. */
+static inline int resot_ps_dependent(uint32_t mode) { return mode==6 || mode==15 || mode==16; }
+/* reT2T: stage 3 in mode 9 looks a table up with two dot products, its own and stage 2's (mode 17), both with the
+ * direction in stage 1's texture (reww_ps_glsl.h). Stage 2 itself then reads as nothing. */
+static inline int resot_ps_dot_table(uint32_t stage, uint32_t mode) { return stage==3 && mode==9; }
+static inline void resot_ps_drop_unread(uint32_t key[RESOT_PS_KEY_WORDS])
+{
+    uint32_t stages=key[32]&255, program=key[33], read=0, keep=0, i, s;
+    if(stages>8) stages=8;
+    if(!key[39]) read=1; /* no combiner program: colour * texture 0 */
+    else {
+#define RESOT_PS_READS(w) do { uint32_t w_=(w); for(i=0;i<32;i+=8) if(((w_>>i)&12)==8) read|=1u<<((w_>>i)&3); } while(0)
+        for(s=0;s<stages;s++) { RESOT_PS_READS(key[s*4]); RESOT_PS_READS(key[s*4+1]); }
+        if(key[34] || key[35]) { RESOT_PS_READS(key[34]); RESOT_PS_READS(key[35]&0xFFFFFF00u); }
+#undef RESOT_PS_READS
+        if((program&31) && !(read&1)) {
+            int seed=1; /* nothing wrote R0's alpha: the final output reads it */
+            for(s=0;s<stages;s++) {
+                uint32_t in=key[s*4], ain=key[s*4+1], ocw=key[s*4+2], aocw=key[s*4+3], hit=0;
+                for(i=0;i<32;i+=8) hit|=((in>>i)&15)==12 || ((ain>>i)&15)==12;
+                if(hit || (((ocw>>12)|(aocw>>12))&4)) break;
+                if((aocw&15)==12 || ((aocw>>4)&15)==12 || ((aocw>>8)&15)==12) { seed=0; break; }
+            }
+            if(seed) read|=1;
+        }
+    }
+    if(key[39] && (read>>3)&1 && resot_ps_dot_table(3,(program>>15)&31)) read|=1u<<1;
+    if(key[39]) for(s=3;s>0;s--) /* reT2T: read by a stage that is read */
+        if((read>>s)&1 && resot_ps_dependent((program>>(s*5))&31)) read|=1u<<(s-1);
+    for(s=0;s<4;s++) {
+        uint32_t mode=(program>>(s*5))&31;
+        if(!((read>>s)&1)) { if(mode!=5) program&=~(31u<<(s*5)); }
+        else if(!key[39] || (mode>=1 && mode<=3) || (s && resot_ps_dependent(mode))) {
+            keep|=((key[RESOT_PS_FLAGS]>>(RESOT_PS_DEPTHCMP+s))&1 ? 1u|1u<<RESOT_PS_DEPTHCMP : 0x111111u)<<s; /* reT2T: a comparison has no border */
+            if(!((key[RESOT_PS_FLAGS]>>(RESOT_PS_CUBE+s))&1) && !((key[RESOT_PS_FLAGS]>>(RESOT_PS_DEPTHCMP+s))&1) && !(key[39] && s && resot_ps_dependent(mode)))
+                keep|=1u<<REPOP_PS_PLAIN_Q|1u<<REPOP_PS_PLAIN_SCALE; /* rePOP */
+            /* 2D, 3D and cube modes are one case of stage_tex (a cube has its own flag) */
+            if(mode>=1 && mode<=3) program=(program&~(31u<<(s*5)))|1u<<(s*5);
+        } else if(resot_ps_dot_table(s,mode)) keep|=(1u<<RESOT_PS_BOUND|1u<<RESOT_PS_ALPHA1)<<s;
+    }
+    /* one stage that does not choose by a bit: the control word's flags say nothing */
+    if(stages==1 && !(((key[2]>>12)|(key[3]>>12))&4)) key[32]&=255;
+    key[33]=program;
+    if(keep&key[RESOT_PS_FLAGS]&(15u<<RESOT_PS_BORDER)) keep|=1u<<REWW_PS_BORDER_UV;
+    key[RESOT_PS_FLAGS]&=keep|1u<<REWW_PS_ALPHA_ONLY;
+}
 /* RE-SoT: inactive words cannot change a pixel; stale registers must not
  * compile duplicate programs on any API. Mirrors the reads in ps_main. */
 static inline void resot_ps_canonical(uint32_t key[RESOT_PS_KEY_WORDS])
@@ -29,12 +92,13 @@ static inline void resot_ps_canonical(uint32_t key[RESOT_PS_KEY_WORDS])
         memset(key,0,32*sizeof(uint32_t));
         key[32]=key[34]=key[35]=0;
     }
+    resot_ps_drop_unread(key); /* reWW */
 }
 /* Key from HwPsConst, viewed as its 168 words so that this header needs no
  * backend types: cw 0, ctl 96, atest 100, tscale 116, misc 132, border_info 152. */
 static inline void resot_ps_key(uint32_t key[RESOT_PS_KEY_WORDS], const void *constants)
 {
-    uint32_t pc[168], flags=0, s;
+    uint32_t pc[168], flags=0, uv=1, s;
     memcpy(pc,constants,sizeof pc);
     memcpy(key,pc,32*sizeof(uint32_t));
     memcpy(key+32,pc+96,4*sizeof(uint32_t));
@@ -45,10 +109,13 @@ static inline void resot_ps_key(uint32_t key[RESOT_PS_KEY_WORDS], const void *co
         memcpy(&u,&pc[152+s*4+2],4); memcpy(&v,&pc[152+s*4+3],4);
         if(bound>0.5f) flags|=1u<<(RESOT_PS_BOUND+s);
         if(cube>0.5f) flags|=1u<<(RESOT_PS_CUBE+s);
-        if(u!=0 || v!=0) flags|=1u<<(RESOT_PS_BORDER+s);
+        if(u!=0 || v!=0) { flags|=1u<<(RESOT_PS_BORDER+s); if(!(u>0 && v>0)) uv=0; }
     }
+    if(uv && (flags&(15u<<RESOT_PS_BORDER))) flags|=1u<<REWW_PS_BORDER_UV;
     flags|=(pc[134]&15)<<RESOT_PS_ALPHA1; /* misc.z */
     flags|=(pc[133]&15)<<RESOT_PS_SHADOW; /* misc.y */
+    flags|=((pc[133]>>4)&15)<<RESOT_PS_SUBRECT; /* reWW: misc.y bits 4-7 */
+    flags|=((pc[133]>>8)&15)<<RESOT_PS_DEPTHCMP; /* reT2T */
     key[RESOT_PS_FLAGS]=flags;
     resot_ps_canonical(key);
 }
@@ -70,15 +137,20 @@ static inline size_t resot_ps_emit(char *out,size_t cap,const char *entry,
     if(n_<0 || (size_t)n_>=cap-len) return 0; len+=(size_t)n_; } while(0)
     RESOT_PS_EMIT("float4 %s(VO i) : SV_Target {\n",entry);
     for(s=0;s<4;s++) {
-        char uv[48];
-        snprintf(uv,sizeof uv,"proj_uv(i.t%u, tscale[%u])",s,s);
+        char uv[96], buv[64];
+        /* reWW: the sample reads the rectangle in place (stage_uv); the guest
+         * border blends by the rectangle's own 0..1 (buv), as ps_main does. */
+        snprintf(buv,sizeof buv,"proj_uv(i.t%u, tscale[%u])",s,s);
+        if(flags&(1u<<(RESOT_PS_SUBRECT+s)))
+            snprintf(uv,sizeof uv,"stage_uv(i.t%u, %uu, tscale[%u], subr[%u], subr[%u])",s,s,s,2*s,2*s+1);
+        else snprintf(uv,sizeof uv,"%s",buv);
         if(!(flags&(1u<<(RESOT_PS_BOUND+s)))) RESOT_PS_EMIT("  float4 s%u = float4(1,1,1,1);\n",s);
         else if(flags&(1u<<(RESOT_PS_CUBE+s)))
             RESOT_PS_EMIT("  float4 s%u = cx%u.Sample(sm%u, i.t%u.xyz);\n",s,s,s+cube_sampler,s);
         else RESOT_PS_EMIT("  float4 s%u = tx%u.Sample(sm%u, %s);\n",s,s,s,uv);
         if(flags&(1u<<(RESOT_PS_ALPHA1+s))) RESOT_PS_EMIT("  s%u.a = 1.0;\n",s);
         if(flags&(1u<<(RESOT_PS_BORDER+s)))
-            RESOT_PS_EMIT("  s%u = guest_border(s%u, %s, border_info[%u], border[%u]);\n",s,s,uv,s,s);
+            RESOT_PS_EMIT("  s%u = guest_border(s%u, %s, border_info[%u], border[%u]);\n",s,s,buv,s,s);
         if(flags&(1u<<(RESOT_PS_SHADOW+s)))
             RESOT_PS_EMIT("  s%u = shadow_sample(s%u, i.t%u, tscale[%u]);\n",s,s,s,s);
         if(((sp>>(s*5))&31)==5) clip=1;

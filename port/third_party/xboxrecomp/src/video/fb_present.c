@@ -161,7 +161,7 @@ static volatile LONG s_render_mode;
 static volatile DWORD s_render_mode_tick;
 int xbox_FramebufferRenderMode(void)
 {
-    return (int)InterlockedCompareExchange(&s_render_mode, 0, 0);
+    return (int)__atomic_load_n(&s_render_mode, __ATOMIC_RELAXED);   /* reT2T: asked at every draw */
 }
 /* RE-SoT: Android touch controls hide their FPS button while this panel
  * occupies the same corner. Read the real state, including keyboard F5. */
@@ -450,11 +450,12 @@ int xbox_FramebufferDebugPanelGet(const uint32_t **pixels, uint32_t *width,
 #if defined(__SWITCH__)
     {
         /* RE-SoT (Switch): players get the frame rate alone (the settings
-         * menu's FPS counter); RESOT_DEV_KEYS=1 keeps the full panel. */
+         * menu's FPS counter). reWW: the full panel (scene, renderer) needs
+         * RESOT_FULL_PANEL=1; RESOT_DEV_KEYS=1 no longer shows it. */
         enum { SMALL_W = 240, SMALL_H = 30 };
         static uint32_t small[SMALL_W * SMALL_H];
         static int dev = -1;
-        if (dev < 0) { const char *e = getenv("RESOT_DEV_KEYS"); dev = e && *e == '1'; }
+        if (dev < 0) { const char *e = getenv("RESOT_FULL_PANEL"); dev = e && *e == '1'; }
         if (!dev) {
             /* Movies are shown without guest flips: there the counter
              * counts the frames put on screen (sdl_gpu_deko3d.cpp). */
@@ -551,12 +552,20 @@ void xbox_SetPostProcessing(int enabled)
 
 int xbox_FramebufferPostProcessing(void)
 {
-    return InterlockedCompareExchange(&s_post_processing, 0, 0) != 0;
+    return __atomic_load_n(&s_post_processing, __ATOMIC_RELAXED) != 0;
 }
 
 void xbox_SetFrameLimit(int fps)
 {
-    if (fps != 30 && fps != 60 && fps != 120) fps = 0;
+    /* reWW: 59 too (the PC community's cap for Warrior Within, which misbehaves
+     * from 60 fps up). */
+    if (fps != 30 && fps != 59 && fps != 60 && fps != 120) fps = 0;
+#if defined(__SWITCH__)
+    {   /* reWW: 30 on a 60 Hz screen = every frame shown for two refreshes */
+        extern void resot_nx_want_swap_interval(unsigned);
+        resot_nx_want_swap_interval(fps == 30 ? 2u : 1u);
+    }
+#endif
     InterlockedExchange(&s_frame_limit, fps);
     InterlockedIncrement(&s_frame_limit_generation);
 #if (defined(__ANDROID__) || defined(__SWITCH__))
@@ -582,6 +591,21 @@ static void fb_limit_frame(void)
     extern int resot_android_effective_frame_limit(int);
     fps=resot_android_effective_frame_limit(fps);
     if(fps!=last_effective) { last_effective=fps; last=0; }
+#endif
+#if defined(__SWITCH__)
+    /* reWW: on the Switch every cap is the vsync's job, never a timer:
+     * 59/60 = swap interval 1, 30 = swap interval 2 (resot_nx_want_swap_interval,
+     * triple-buffered swapchain). Console run 4 (2026-12-10): in levels the timer
+     * ran twice a frame, on the title thread (direct flips, nv2a_direct.inc) and on
+     * the executor (nv2a_hw_flush_present), sharing one `last`: each frame waited
+     * two 1/59 s slots, 29.4-29.5 fps with both threads ~40% asleep. A 59 timer on
+     * a 60 Hz screen also drops one refresh a second (judder). RESOT_TIMER_CAP=1
+     * brings the timer back. */
+    {
+        static int timer = -1;
+        if (timer < 0) { const char *e = getenv("RESOT_TIMER_CAP"); timer = e && *e == '1'; }
+        if (!timer && (fps >= 59 || fps == 30)) return;
+    }
 #endif
     LONG current_generation = InterlockedCompareExchange(&s_frame_limit_generation, 0, 0);
     LONGLONG deadline, remaining;

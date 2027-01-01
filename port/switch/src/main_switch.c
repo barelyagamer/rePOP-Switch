@@ -38,8 +38,12 @@
 #include "sha256.h"
 #include "../../windows/src/options.h"
 
+#ifndef RESOT_REGS_PINNED
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+#endif
+#ifndef RESOT_REGS_PINNED
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 extern MCPXAPUState *g_apu_state;
 
@@ -216,8 +220,16 @@ static void *log_flush_main(void *unused)
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
         if (prio < 0x3F) svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)(prio + 1));
     }
-    for (;;) {
+    for (unsigned n = 0;; n++) {
         svcSleepThread(250000000ll);
+        if (n % 240u == 0) {   /* once a minute: the time of day, to find the moment of a picture or a report in the log */
+            time_t now = time(NULL);
+            struct tm tm;
+            localtime_r(&now, &tm);
+            extern uint32_t xbox_ContiguousAllocatedBytes(void);
+            fprintf(stderr, "[TIME] %04d-%02d-%02d %02d:%02d:%02d; the game's 64 MB window: at most %u KB used so far\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                    tm.tm_hour, tm.tm_min, tm.tm_sec, (unsigned)(xbox_ContiguousAllocatedBytes() >> 10));
+        }
         fflush(stderr);   /* into the ring: a memcpy under the stream lock */
         fflush(stdout);
         resot_log_sync();
@@ -313,7 +325,7 @@ int resot_nx_exception(uint32_t desc, ucontext_t *uc)
             (unsigned)desc, (unsigned long long)uc->uc_mcontext.esr,
             (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)fault);
     {
-        extern char __start__[];   /* the NRO's base: PC offsets match rePOP.map */
+        extern char __start__[];   /* the NRO's base: PC offsets match reWW.map */
         fprintf(stderr, "  PC = rePOP.elf+0x%llX, LR = rePOP.elf+0x%llX\n",
                 (unsigned long long)(uc->uc_mcontext.pc - (uintptr_t)__start__),
                 (unsigned long long)(uc->uc_mcontext.regs[30] - (uintptr_t)__start__));
@@ -413,7 +425,7 @@ static void set_default(const char *name, const char *value)
 static Handle s_game_thread = INVALID_HANDLE;
 
 /* Where the title thread is, from the kernel: paused for a moment, its PC and
- * LR read, resumed. Mapped with rePOP.map / addr2line, it names the function a
+ * LR read, resumed. Mapped with reWW.map / addr2line, it names the function a
  * hang spins in when the guest-level traces cannot (RESOT_SAMPLE_SECS). */
 static volatile uintptr_t s_game_tp;   /* the title thread's TLS pointer (game_main) */
 /* RE-SoT: for the stutter diagnostics in the kernel layer (kernel_sync.c). */
@@ -446,9 +458,16 @@ static void sample_game_thread(void)
          * among them) say which game function is waiting. */
         extern RECOMP_TLS uint32_t g_xbox_kernel_caller;
         uintptr_t tp = (uintptr_t)__builtin_thread_pointer();
+#ifdef RESOT_REGS_PINNED   /* reWW: the guest esp is a host register of the sampled thread */
+        uintptr_t off_esp = 0, off_kc = (uintptr_t)&g_xbox_kernel_caller - tp;
+        if (s_game_tp && off_kc < 0x100000) {
+            uint32_t esp = (uint32_t)ctx.cpu_gprs[RESOT_PIN_ESP_X].x;
+#else
         uintptr_t off_esp = (uintptr_t)&g_esp - tp, off_kc = (uintptr_t)&g_xbox_kernel_caller - tp;
         if (s_game_tp && off_esp < 0x100000 && off_kc < 0x100000) {
             uint32_t esp = *(volatile uint32_t *)(s_game_tp + off_esp);
+#endif
+            (void)off_esp;
             uint32_t kc = *(volatile uint32_t *)(s_game_tp + off_kc);
             char line[256]; int at = 0;
             if (esp >= 0x10000 && esp < 0x08000000u - 64)
@@ -461,8 +480,8 @@ static void sample_game_thread(void)
     }
 }
 
-/* Where every rePOP thread is (newlib_switch.c registers them): offsets
- * from rePOP's load address in the emulator (0x8500000 under Ryujinx), for
+/* Where every reWW thread is (newlib_switch.c registers them): offsets
+ * from reWW's load address in the emulator (0x8500000 under Ryujinx), for
  * addr2line. A thread inside the kernel shows the PC of its svc. */
 extern Handle g_resot_threads[64];
 extern const char *g_resot_thread_kind[64];
@@ -497,8 +516,8 @@ static void report_thread_load(void)
 }
 
 /* RESOT_PROFILE=<seconds>: a sampling profiler. Every 2 ms each registered
- * thread is paused for a moment and its PC counted (offsets from rePOP's
- * load address; resolve with nm on rePOP.elf). At <seconds> after boot and
+ * thread is paused for a moment and its PC counted (offsets from reWW's
+ * load address; resolve with nm on reWW.elf). At <seconds> after boot and
  * every 20 s after, the counts are written to profile-<n>.txt and reset. */
 #define PROF_SLOTS 16384
 static struct { u64 pc; u32 count; u8 thread; } s_prof[PROF_SLOTS];
@@ -513,7 +532,7 @@ static void prof_hit(u64 pc, unsigned thread)
     }
 }
 /* RE-SoT (run 35): RESOT_CPU_MHZ=<1224|1428|1581|1785>, off by default: the CPU
- * clock while rePOP runs. The title thread is the frame-rate limit in fights and
+ * clock while reWW runs. The title thread is the frame-rate limit in fights and
  * busy rooms (84-95% busy at the stock 1020 MHz, console runs 32-34) and runs
  * nothing but CPU work, so it scales with the clock. Only the clock steps
  * Horizon itself uses (1785 MHz is its CPU boost mode). Re-applied every 5 s
@@ -561,7 +580,7 @@ static void *cpu_clock_main(void *arg)
     }
     return NULL;
 }
-/* RE-SoT (run 39): what the system gives rePOP, read only (nothing is set):
+/* RE-SoT (run 39): what the system gives reWW, read only (nothing is set):
  * CPU, GPU and memory clocks, at start and again 20 s in, in gameplay. */
 static u32 clock_read(PcvModuleId id, PcvModule old_id)
 {
@@ -776,19 +795,21 @@ static void sample_all_threads(void)
         svcSetThreadActivity(h, ThreadActivity_Runnable);
         if (R_FAILED(rc)) continue;
         {
-            /* The code addresses on its stack: rePOP's own text, as offsets
+            /* The code addresses on its stack: reWW's own text, as offsets
              * from the mapping that holds the PC's caller (LR). */
             MemoryInfo mi; u32 pi;
             char line[600];
             int len = snprintf(line, sizeof line, "[SAMPLE] thread %u (%s): PC 0x%llX LR 0x%llX stack:",
                                i, g_resot_thread_kind[i], (unsigned long long)ctx.pc.x,
                                (unsigned long long)ctx.lr);
-            if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, ctx.lr)) && mi.perm == Perm_Rx) {
+            /* reT2T: a thread inside a system call shows no LR in Ryujinx: our own text then */
+            if ((R_SUCCEEDED(svcQueryMemory(&mi, &pi, ctx.lr)) && mi.perm == Perm_Rx) ||
+                (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)&sample_one_thread)) && mi.perm == Perm_Rx)) {
                 const u64 *sp = (const u64 *)(uintptr_t)ctx.sp;
                 int shown = 0;
                 for (int k = 0; k < 512 && shown < 14; k++) {
                     MemoryInfo si;
-                    if (k % 64 == 0 && (R_FAILED(svcQueryMemory(&si, &pi, (u64)(uintptr_t)(sp + k))) ||
+                    if ((k == 0 || !((uintptr_t)(sp + k) & 0xFFFu)) && (R_FAILED(svcQueryMemory(&si, &pi, (u64)(uintptr_t)(sp + k))) ||
                                         !(si.perm & Perm_R))) break;
                     u64 v = sp[k];
                     if (v >= mi.addr && v < mi.addr + mi.size) {
@@ -803,7 +824,13 @@ static void sample_all_threads(void)
     }
 }
 
+#ifdef RESOT_REGS_PINNED   /* reWW: saves x19..x26, sets the memory base (switch_prelude.h) */
+extern void * game_main(void *);
+RESOT_GUEST_THREAD(game_main, game_main_body);
+static __attribute__((used)) void *game_main_body(void *unused)
+#else
 static void *game_main(void *unused)
+#endif
 {
     void *xbe_data = NULL;
     size_t xbe_size = 0;
@@ -842,8 +869,15 @@ static void *game_main(void *unused)
         return NULL;
     }
     s_game_tp = (uintptr_t)__builtin_thread_pointer();
+#ifdef RESOT_CALLTREE
+    { extern void resot_ct_title(void); resot_ct_title(); }
+#endif
     g_xbox_mem_offset = xbox_GetMemoryOffset();
-    { extern uintptr_t g_xbox_mem_base_ro; g_xbox_mem_base_ro = (uintptr_t)g_xbox_mem_offset; }
+    { extern uintptr_t g_xbox_mem_base_ro; g_xbox_mem_base_ro = (uintptr_t)g_xbox_mem_offset;
+#ifdef RESOT_REGS_PINNED
+      g_pin_membase = g_xbox_mem_base_ro;   /* reWW: this thread's copy (x26) */
+#endif
+    }
     printf("Xbox memory mapped. Offset: 0x%llX\n", (unsigned long long)g_xbox_mem_offset);
     if (getenv("RESOT_APERTURE_SELFTEST")) {
         /* Exercise the tiled-aperture emulation (resot_nx_exception): words,
@@ -906,13 +940,14 @@ static void *game_main(void *unused)
 }
 
 /* Every way out: the audio service stopped and the GPU given its work back
- * first, so ending rePOP never leaves a service mid-transfer (a hard _exit
+ * first, so ending reWW never leaves a service mid-transfer (a hard _exit
  * in the middle of live GPU and audio work froze the console). */
 extern void xa2_shutdown(void);
 extern void resot_nx_gpu_quiesce(void);
 static void quit(int code)
 {
     fprintf(stderr, "[EXIT] closing cleanly (code %d)\n", code);
+    { extern void resot_filler_wait(void); resot_filler_wait(); }
     xa2_shutdown();
     resot_nx_gpu_quiesce();
     fflush(stderr);
@@ -938,7 +973,7 @@ int main(int argc, char **argv)
     pthread_t thread, flush;
     pthread_attr_t attr;
     int width, height;
-    (void)argc; (void)argv;
+    (void)argv;
 
     mkdir(RESOT_DIR, 0755);
     mkdir(RESOT_DIR "/saves", 0755);
@@ -973,11 +1008,20 @@ int main(int argc, char **argv)
                 RESOT_TARGET_ID, (int)type, (unsigned long long)(total >> 20));
         {
             /* RE-SoT: the title ID a clock tool (sys-clk) matches app profiles on:
-             * in title mode it is the game rePOP was started through. */
+             * in title mode it is the game reWW was started through. */
             u64 pid = 0;
             svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
             fprintf(stderr, "[BOOT] running as program ID %016llX (clock profiles must use this ID)\n",
                     (unsigned long long)pid);
+            /* reWW: how it was started (a forwarder brings its own address space and heap). */
+            u64 aslr = 0, heap = 0, sysres = 0, cores = 0;
+            svcGetInfo(&aslr, InfoType_AslrRegionSize, CUR_PROCESS_HANDLE, 0);
+            svcGetInfo(&heap, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
+            svcGetInfo(&sysres, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+            svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+            fprintf(stderr, "[BOOT] address space %llu MB, heap region %llu MB, system resource %llu MB, cores 0x%llX, %d arguments\n",
+                    (unsigned long long)(aslr >> 20), (unsigned long long)(heap >> 20), (unsigned long long)(sysres >> 20),
+                    (unsigned long long)cores, argc);
         }
         if (type != AppletType_Application && type != AppletType_SystemApplication) {
             fail("rePOP needs title mode: hold R while starting a game and pick rePOP in the "
@@ -985,6 +1029,8 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+
+    { extern const char *resot_code_blocks_status(void); fprintf(stderr, "%s\n", resot_code_blocks_status()); }
 
     /* sdmc:/switch/rePOP/env.txt: KEY=VALUE lines set before the defaults,
      * so experiments (a renderer off, audio off, a trace on) need no rebuild:
@@ -1007,6 +1053,15 @@ int main(int argc, char **argv)
             fprintf(stderr, "[BOOT] env.txt: %s=%s\n", line, eq + 1);
         }
         if (env) fclose(env);
+    }
+
+    {   /* Holding the Capture button saves the last 30 seconds as a video. Started through most games that works by itself (the first console run, 25 Dec 2026: nine
+         * videos). RESOT_VIDEO=1 asks for it where the host game leaves it to the program; the system then keeps the videos in 96 MB of our memory. */
+        const char *e = getenv("RESOT_VIDEO");
+        if (e && *e == '1') {
+            Result rc = appletInitializeGamePlayRecording();
+            fprintf(stderr, "[BOOT] videos with the Capture button: %s (%X)\n", R_SUCCEEDED(rc) ? "on" : "not available", rc);
+        }
     }
 
     {
@@ -1070,7 +1125,7 @@ int main(int argc, char **argv)
         extern void resot_nx_splash(void);
         resot_nx_splash();   /* "Ported by Barely A Gamer", ~5 s; before the renderer takes the window */
         extern void resot_nx_prepare_shaders(const char *game_dir);
-        resot_nx_prepare_shaders(s_game_dir);   /* RE-SoT (2026-12-23): shaders the SD cache lacks, before the game (prepare_switch.c) */
+        resot_nx_prepare_shaders(s_game_dir);   /* reWW: shaders the SD cache lacks, before the game (prepare_switch.c) */
     }
 
     pthread_attr_init(&attr);
@@ -1122,6 +1177,7 @@ int main(int argc, char **argv)
                     static long last_kicks = -1;
                     static int armed = 1, stalls;
                     long kicks = xbox_Nv2aKickTotal();
+                    { extern void resot_code_blocks_ok(void); if (kicks > 200) resot_code_blocks_ok(); }   /* the game draws */
                     if (kicks != last_kicks) armed = 1;
                     else if (armed && kicks > 2000 && stalls < 3) {
                         armed = 0; stalls++;
@@ -1148,7 +1204,7 @@ int main(int argc, char **argv)
             /* A frame running past 50 ms (the [SPIKE] lines say most were the
              * title's own, console run 18): where the title thread is, up to
              * three samples a spike, 200 in all. PCs resolve with nm on the
-             * matching rePOP.elf. */
+             * matching reWW.elf. */
             extern volatile uint64_t g_resot_flip_tick;
             static uint64_t sampled_flip;
             static int per_spike, total;
@@ -1160,13 +1216,15 @@ int main(int argc, char **argv)
              * loading screens before the stutters that mattered. 600 in all. */
             {
                 static const unsigned at_ms[5] = {50, 120, 250, 500, 900};
-                uint64_t ms = flip ? armTicksToNs(now - flip) / 1000000ull : 0;
+                uint64_t ms = flip && now > flip ? armTicksToNs(now - flip) / 1000000ull : 0;   /* a flip on the other core after "now" was read is not a long frame */
                 if (flip && per_spike < 5 && ms >= at_ms[per_spike] && total < 600) {
                     per_spike++; total++;
                     fprintf(stderr, "[SPIKE-SAMPLE] frame running %llu ms:\n", (unsigned long long)ms);
                     sample_game_thread();
                     sample_one_thread(1);   /* the NV2A executor (nv2a-ack) */
-                    if (per_spike == 3 && total < 400) sample_all_threads();
+                    static int all_first = -1;   /* reT2T: RESOT_SPIKE_ALL=1: every thread at the first sample too (loading films) */
+                    if (all_first < 0) { const char *e = getenv("RESOT_SPIKE_ALL"); all_first = e && *e == '1'; }
+                    if ((per_spike == 3 || (all_first && per_spike == 1)) && total < 400) sample_all_threads();
                 }
             }
         }

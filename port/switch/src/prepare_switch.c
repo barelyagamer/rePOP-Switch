@@ -1,20 +1,20 @@
-/* rePOP: first-run shader preparation (RE-SoT, 2026-12-23, ported from reWW).
+/* reWW: first-run shader preparation.
  *
  * Every program the game can ask for is compiled here, at boot, after the splash
  * and before the game starts, behind a progress screen; the result is kept in
- * sdmc:/switch/rePOP/shadercache/shaders.pack, so it happens once. When nothing is
- * missing the screen never appears. A program first met while playing is drawn by
- * the reference programs until it is compiled, which makes the first visit to an
- * area stutter.
+ * sdmc:/switch/rePOP/shadercache, so it happens once. When nothing is missing the
+ * screen never appears. A program first met while playing is drawn by the
+ * reference programs until it is compiled, which cost 50-60 ms GPU frames
+ * (console run 19, the first beach fights).
  *
  * Surface programs ("specialized combiners") are generated from our own template
  * and a key of register-combiner settings: the built-in list (combiner_list.c) and
  * the keys this console met (shadercache/combiners.txt, nv2a_hw_native.inc).
  *
  * Vertex programs are the game's own, so none ship with the port: they are read
- * from the player's game files. game/shaders.bin holds them: records of {4-byte id,
- * size, 2078h | instructions << 16, NV2A instructions} (Warrior Within's id is 8
- * bytes). Any made elsewhere are learnt in shadercache/vertex.txt.
+ * from the player's game files. shaders.bin holds nearly all of them (410 records, 290
+ * different programs, after a 4-byte version): {8-byte id, size, 2078h | instructions << 16, NV2A
+ * instructions}. The few made elsewhere are learnt in shadercache/vertex.txt.
  *
  * RESOT_PREPARE=0 skips this; B (or +) on the screen skips the rest until the
  * next start.
@@ -39,6 +39,7 @@ extern uint32_t nv2a_ng_pack_vertex(const uint32_t *raw, uint32_t count, uint32_
 extern uint64_t nv2a_ng_vertex_key(const uint32_t *packed, uint32_t count);
 extern int nv2a_ng_vertex_cached(uint64_t key);
 extern int nv2a_ng_prepare_vertex(const uint32_t *packed, uint32_t count);
+extern void nv2a_ng_log_vertex(const uint32_t *packed, uint32_t count);
 extern void resot_dk_prep_begin(void);
 extern unsigned resot_dk_prep_end(int drop, unsigned *failed, double *uam_seconds);
 extern unsigned resot_dk_prep_count(void);
@@ -62,7 +63,20 @@ static uint64_t *s_vs_seen;               /* open addressing, 0 = free */
 
 static unsigned s_met;    /* how many of s_keys were met while playing */
 
+static void add_one(const uint32_t *words, int listed);
+/* A stage with a border colour: the usual kind (both ways, filtered) has a shorter
+ * program (bit 25, reww_ps_glsl.h); the lists, older than it, do not say which. */
 static void add_key(const uint32_t *words, int listed)
+{
+    add_one(words, listed);
+    if ((words[40] & 0xF0000u) && !(words[40] >> 25 & 1)) {
+        uint32_t w[KEY_WORDS];
+        memcpy(w, words, sizeof w);
+        w[40] |= 1u << 25;
+        add_one(w, listed);
+    }
+}
+static void add_one(const uint32_t *words, int listed)
 {
     uint32_t w[KEY_WORDS];
     memcpy(w, words, sizeof w);
@@ -156,6 +170,9 @@ static unsigned read_game_programs(const char *game_dir)
     fprintf(stderr, "[PREPARE] shaders.bin: %u records, %u different programs\n", records, found);
     return found;
 }
+
+/* rePOP: the one-stage states of reWW's add_simple (576 guesses, about six minutes on a console) are left out: Sands of Time's own are few and all in
+ * the list (devdata/tools/sot/make_list.py: met on a tour through the whole game, and the variants of its nine effect definitions). */
 
 static unsigned read_vertex_log(const char *path)
 {
@@ -252,6 +269,79 @@ static unsigned progress(unsigned total)
     return n < total ? n : total;
 }
 
+/* The game makes a few vertex programs itself while it runs: two at startup, and
+ * any effect combination its shaders.bin lacks, assembled at the first draw that
+ * asks for it. target_hooks.c reports each program when Direct3D creates it; this
+ * thread compiles it then, not when it is first drawn, and vertex.txt makes it part
+ * of the next boot's preparation. */
+typedef struct Made { uint32_t count, raw[VS_MAX * 4]; } Made;
+#define MADE_MAX 512
+static Made *s_made[MADE_MAX];
+static unsigned s_made_in, s_made_out;
+static pthread_mutex_t s_made_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_made_cond = PTHREAD_COND_INITIALIZER;
+
+static void *made_worker(void *arg)
+{
+    static uint32_t packed[VS_MAX * 4];
+    (void)arg;
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+    for (;;) {
+        Made *m;
+        uint32_t n;
+        uint64_t key;
+        pthread_mutex_lock(&s_made_lock);
+        while (s_made_in == s_made_out) pthread_cond_wait(&s_made_cond, &s_made_lock);
+        m = s_made[s_made_out++ % MADE_MAX];
+        pthread_mutex_unlock(&s_made_lock);
+        n = nv2a_ng_pack_vertex(m->raw, m->count, packed);
+        free(m);
+        if (!n) continue;
+        key = nv2a_ng_vertex_key(packed, n);
+        if (nv2a_ng_vertex_cached(key)) continue;
+        {
+            u64 t0 = armGetSystemTick();
+            int ok = nv2a_ng_prepare_vertex(packed, n);
+            if (ok) nv2a_ng_log_vertex(packed, n);
+            fprintf(stderr, "[PREPARE] the game made a vertex program of its own (%u instructions): %s in %.0f ms\n",
+                    n, ok ? "compiled" : "failed", armTicksToNs(armGetSystemTick() - t0) / 1e6);
+        }
+    }
+    return NULL;
+}
+
+/* func: the Xbox shader (header 0x2078 | count << 16, then the instructions). */
+void resot_nx_vertex_created(const uint32_t *func)
+{
+    static int started;
+    const char *env;
+    uint32_t count = func[0] >> 16;
+    Made *m;
+    if ((func[0] & 0xFFFFu) != 0x2078u || !count || count > VS_MAX) return;
+    if (started < 0) return;
+    if (!started) {
+        pthread_t t;
+        pthread_attr_t attr;
+        env = getenv("RESOT_PREPARE");
+        if (env && *env == '0') { started = -1; return; }
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 8u << 20);
+        started = pthread_create(&t, &attr, made_worker, NULL) == 0 ? 1 : -1;
+        if (started > 0) pthread_detach(t);
+        pthread_attr_destroy(&attr);
+        if (started < 0) return;
+    }
+    if (!(m = malloc(sizeof *m))) return;
+    m->count = count;
+    memcpy(m->raw, func + 1, (size_t)count * 16);
+    pthread_mutex_lock(&s_made_lock);
+    if (s_made_in - s_made_out < MADE_MAX) { s_made[s_made_in++ % MADE_MAX] = m; m = NULL; }
+    pthread_mutex_unlock(&s_made_lock);
+    pthread_cond_signal(&s_made_cond);
+    free(m);
+}
+
 void resot_nx_prepare_shaders(const char *game_dir)
 {
     const char *env = getenv("RESOT_PREPARE");
@@ -269,6 +359,13 @@ void resot_nx_prepare_shaders(const char *game_dir)
             if (i < resot_builtin_combiner_met) s_met = missing + 1;
             s_keys[missing++] = s_keys[i];
         }
+    /* reT2T: without the shader pack nearly 6,600 surfaces are missing, and a console takes about 0.6 s for each (WW's logs: 700 in 434 s):
+     * over an hour before the first start. Then only those met while playing and the game's vertex programs are built here (about 400: 4 minutes);
+     * the others are built in the background when the game first asks for one. RESOT_PREPARE=2 = all of them (that is how the pack is made). */
+    if (missing > s_met + 700 && !(env && *env == '2')) {
+        fprintf(stderr, "[PREPARE] no shader pack: %u surfaces are left to be built when the game asks for them\n", missing - s_met);
+        s_count = s_met;
+    } else
     s_count = missing;
     s_vs_seen = calloc(VS_SEEN, sizeof *s_vs_seen);
     programs = read_game_programs(game_dir);

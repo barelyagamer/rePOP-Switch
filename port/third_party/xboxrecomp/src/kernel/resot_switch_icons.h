@@ -18,9 +18,17 @@
 #if defined(__SWITCH__) && RESOT_RUNTIME_RETAIL && defined(__has_include)
 #if __has_include("../../../../game/resot_switch_icons_data.h")
 #include "../../../../game/resot_switch_icons_data.h"
+#ifdef RESOT_SWITCH_ICONS_DATA_HASH
+/* reWW: WW's font sheet (its button prompts are font characters); the data
+ * header names the sheet it was drawn for. */
+#define RESOT_SWITCH_ICONS_SHEET_W RESOT_SWITCH_ICONS_DATA_W
+#define RESOT_SWITCH_ICONS_SHEET_H RESOT_SWITCH_ICONS_DATA_H
+#define RESOT_SWITCH_ICONS_HASH RESOT_SWITCH_ICONS_DATA_HASH
+#else
 #define RESOT_SWITCH_ICONS_SHEET_W 512u
 #define RESOT_SWITCH_ICONS_SHEET_H 256u
 #define RESOT_SWITCH_ICONS_HASH 0x72F72D83u
+#endif
 
 /* The enlarged sheet with Switch icons, or NULL (caller frees). px is the
  * guest sheet, 0xAARRGGBB, 512x256. */
@@ -58,8 +66,17 @@ static uint32_t *resot_switch_icons_pixels(const uint32_t *px)
             big[(size_t)y * BW + x] = out;
         }
     }
+#ifdef RESOT_SWITCH_ICONS_HAS_MODE
+    /* reWW: face icons follow the controls (input_switch.c): by position by
+     * default, by letter with RESOT_BUTTONS=letter. */
+    const char *btn = getenv("RESOT_BUTTONS");
+    const unsigned skip_mode = btn && !strcmp(btn, "letter") ? 1u : 2u;
+#endif
     /* each icon replaces its rectangle; upright icon -> upside-down sheet */
     for (i = 0; i < sizeof s_resot_switch_icons / sizeof s_resot_switch_icons[0]; i++) {
+#ifdef RESOT_SWITCH_ICONS_HAS_MODE
+        if (s_resot_switch_icons[i].mode == skip_mode) continue;
+#endif
         uint32_t iw = (s_resot_switch_icons[i].x1 - s_resot_switch_icons[i].x0 + 1u) * S;
         uint32_t ih = (s_resot_switch_icons[i].y1 - s_resot_switch_icons[i].y0 + 1u) * S;
         uint32_t bx = s_resot_switch_icons[i].x0 * S, by = s_resot_switch_icons[i].y0 * S;

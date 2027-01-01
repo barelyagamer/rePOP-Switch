@@ -1,4 +1,4 @@
-/* RE-SoT (2026-12-23, from reWW): a second, private copy of the vertex program decoder and packer, for
+/* reWW: a second, private copy of the vertex program decoder and packer, for
  * shader preparation. The renderer's copy holds the program memory of the frame
  * being drawn; packing a program there from another thread would change it.
  * One thread at a time: the boot preparation, then resot_nx_vertex_created's. */
@@ -12,6 +12,8 @@
 #define nv2a_vsh_gpu_const_count resot_prep_nv2a_vsh_gpu_const_count
 #define nv2a_vsh_input_mask resot_prep_nv2a_vsh_input_mask
 #define nv2a_vsh_pack_gpu resot_prep_nv2a_vsh_pack_gpu
+#define nv2a_vsh_pass_kind resot_prep_nv2a_vsh_pass_kind
+#define nv2a_vsh_pass_run resot_prep_nv2a_vsh_pass_run
 #define nv2a_vsh_pos_w_inputs resot_prep_nv2a_vsh_pos_w_inputs
 #define nv2a_vsh_program_generation resot_prep_nv2a_vsh_program_generation
 #define nv2a_vsh_program_key resot_prep_nv2a_vsh_program_key

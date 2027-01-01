@@ -32,8 +32,8 @@ uint32_t nv2a_pb_exec_payload(uint32_t subch, uint32_t method,
                 uint32_t per = method == NV097_ARRAY_ELEMENT16 ? 2 : 1;
                 if (take > (NV_MAX_INDICES-s_gpu.idx_count)/per) take = (NV_MAX_INDICES-s_gpu.idx_count)/per;
                 for (i = 0; i < take; i++) {
-                    s_gpu.idx[s_gpu.idx_count++] = (uint16_t)data[i];
-                    if (per == 2) s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(data[i] >> 16);
+                    s_gpu.idx_buf[s_gpu.idx_count++] = (uint16_t)data[i];
+                    if (per == 2) s_gpu.idx_buf[s_gpu.idx_count++] = (uint16_t)(data[i] >> 16);
                 }
             }
         }

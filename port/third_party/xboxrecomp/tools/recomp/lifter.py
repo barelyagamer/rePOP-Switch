@@ -2112,6 +2112,9 @@ class Lifter:
             return [f"/* shift: bad operands */"]
         dst = _fmt_operand_read(ops[0])
         cnt = _fmt_operand_read(ops[1])
+        # A count in cl is taken modulo 32 (from reGettingUp, e2f49a1): above 31 it is undefined in C, and the compiler reasons from that.
+        if ops[1].type != "imm":
+            cnt = f"({cnt} & 31)"
         out = []
         if self.needs_cf:
             w = (_operand_width(ops[0]) or 4) * 8
@@ -3309,9 +3312,13 @@ class Lifter:
             if nops >= 2:
                 src = _fmt_operand_read(ops[1])
                 return [_sse_write(ops[0], f"(float)(int32_t){src}") + " /* cvtsi2ss */"]
-        if m in ("cvtss2si", "cvttss2si"):
+        if m == "cvtss2si":
+            # rounds to the nearest number (MXCSR); it was cut off like cvttss2si until 2026-12-31 (found in reGettingUp)
             if nops >= 2:
-                return [_fmt_operand_write(ops[0], f"(int32_t){_sse_read(ops[1])}") + f" /* {m} */"]
+                return [_fmt_operand_write(ops[0], f"recomp_cvtt(__builtin_rintf({_sse_read(ops[1])}))") + " /* cvtss2si */"]
+        if m == "cvttss2si":
+            if nops >= 2:
+                return [_fmt_operand_write(ops[0], f"recomp_cvtt({_sse_read(ops[1])})") + f" /* {m} */"]
         if m == "cvtsi2sd":
             if nops >= 2:
                 src = _fmt_operand_read(ops[1])
@@ -3509,6 +3516,8 @@ class Lifter:
                         return [f"fp_push(MEMF({_fmt_mem(ops[0])})); /* fld float */"]
                     elif ops[0].mem_size == 8:
                         return [f"fp_push(MEMD({_fmt_mem(ops[0])})); /* fld double */"]
+                    elif ops[0].mem_size == 10:
+                        return [f"fp_push(recomp_load80({_fmt_mem(ops[0])})); /* fld binary80 (reWW's fix; read as a float here until 2026-12-31) */"]
                     return [f"fp_push(MEMF({_fmt_mem(ops[0])})); /* fld */"]
                 if ops[0].type == "reg":
                     # fld st(i) pushes a COPY of st(i). Was a no-op comment,
@@ -3536,6 +3545,8 @@ class Lifter:
                     return [f"MEMF({_fmt_mem(ops[0])}) = (float)fp_top();{do_pop} /* {m} */"]
                 elif ops[0].mem_size == 8:
                     return [f"MEMD({_fmt_mem(ops[0])}) = fp_top();{do_pop} /* {m} */"]
+                elif ops[0].mem_size == 10:
+                    return [f"recomp_store80({_fmt_mem(ops[0])}, fp_top());{do_pop} /* {m} binary80 */"]
             # fst/fstp st(i): copy st0 to st(i); fstp then pops. This used to be
             # a bare comment -- a no-op -- which LEAKS the FPU stack. `fstp st(0)`
             # is the common idiom for "pop the value fptan/fsincos just pushed";

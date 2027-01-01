@@ -871,7 +871,13 @@ static int fence_readable(uint32_t va, uint32_t bytes)
      * just "not null": the device pointer is zero until the title creates the
      * device, and this thread polls from before that. Rejecting only 0 let
      * dev + get_ptr_off through as 0x34 and faulted on the very first tick. */
-    if (g_memory_base == NULL || va < XBOX_FS_BASE)
+    /* RE-T2T: XBOX_TIB_MAIN, not XBOX_FS_BASE. That one is the CALLING thread's TIB
+     * since TIBs became per-thread, so on a spawned guest thread everything below
+     * its own block (the D3D device in the image among it) read as unmapped:
+     * kick_capture recorded fence 0, and a fence kicked there was only published
+     * by the 2 s idle rule. T2T draws its loading movie on such a thread, at one
+     * picture per 2 s (boot12-19, 2026-12-24). */
+    if (g_memory_base == NULL || va < XBOX_TIB_MAIN)
         return 0;
     /* The contiguous window is mapped separately and sits far above the main
      * range, so a size check against g_memory_size rejects it. The fence a
@@ -1245,6 +1251,19 @@ static void kick_pair_lock(void)
     EnterCriticalSection(&s_kick_pair_lock);
 }
 
+/* reT2T: D3D's counter (device +0x2C) names the fence it will write NEXT: SetFence (0x004E9700) puts the counter's value into the ring and then adds 2,
+ * and KickOff's own "GPU is idle" branch reports the counter minus 2. The mirror reported the counter itself, one fence too new: everything used after
+ * the last fence written, up to the next one, passed for drawn although the executor had not seen it. D3D's waits then ended too early: the game's three
+ * sprite buffers (0x000C0CD0, 24,000 corners in all) came round within two frames as soon as an explosion added its fire and smoke, and were written over
+ * before they were drawn: corners of one effect with the picture and blending of another, for half a second (main menu, about every two minutes).
+ * RESOT_FENCE_EXACT=0: as before. The 2 s idle case (s_fence_idle) stays generous, so that a wait nobody will end cannot hang the game. */
+static int fence_exact(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_FENCE_EXACT"); on = !(e && *e == '0'); }
+    return on;
+}
+static int s_fence_idle;
 static void kick_capture(void)
 {
     if (!g_nv2a_memory) return;
@@ -1258,6 +1277,7 @@ static void kick_capture(void)
         if (fence_readable(dev + g_fence_mirrors[i].put_off, 4))
             s_kick_pair_fence[i] = *(volatile uint32_t *)
                 ((uintptr_t)(dev + g_fence_mirrors[i].put_off) + g_memory_offset);
+        if (fence_exact() && s_kick_pair_fence[i] > 2u) s_kick_pair_fence[i] -= 2u;
     }
     s_kick_pair_valid = 1;
     {   /* RE-SoT: this KickOff's own record; the title is its only writer. */
@@ -1283,7 +1303,7 @@ static void kick_pair_fences(uint32_t put)
     ok = s_kick_pair_valid && s_kick_pair_put == put;
     for (int i = 0; i < g_fence_mirror_count; i++) {
         if (!g_fence_mirrors[i].pending_ptr) continue;
-        if (ok) g_fence_mirrors[i].pending_value = s_kick_pair_fence[i];
+        if (ok) g_fence_mirrors[i].pending_value = s_kick_pair_fence[i] + (s_fence_idle && fence_exact() ? 2u : 0u);
         else g_fence_mirrors[i].pending_ptr = 0;
     }
     LeaveCriticalSection(&s_kick_pair_lock);
@@ -1331,6 +1351,10 @@ int xbox_Nv2aCaughtUp(void)
         if (g_fence_mirrors[i].pending_ptr) return 0;   /* published after the scan */
     return 1;
 }
+
+/* reT2T: the KickOffs made so far, and whether the executor has executed that many. */
+long xbox_Nv2aKicksIssued(void) { return s_kick_issued; }
+int xbox_Nv2aKicksReached(long upto) { return (int32_t)((uint32_t)s_kick_done - (uint32_t)upto) >= 0; }
 
 /* RE-SoT: has the executor executed every submission it was given? Unlike
  * xbox_Nv2aCaughtUp, fences still to be published do not count: nothing more
@@ -1458,6 +1482,16 @@ static void kick_report(void)
     last = now;
 }
 
+/* reT2T, a test: RESOT_TEST_LAG=<ms>: the executor sleeps that long before each submission, after the one before it was reported done. The game then has the time to use
+ * whatever that report set free, as on the console, where it is quicker than the executor; in the emulator the executor mostly wins such a race and hides a report that comes
+ * too early. */
+static void test_lag(void)
+{
+    static int ms = -1;
+    if (ms < 0) { const char *e = getenv("RESOT_TEST_LAG"); ms = e ? atoi(e) : 0; }
+    if (ms > 0) Sleep((DWORD)ms);
+}
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
@@ -1541,6 +1575,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     uint32_t kput = s_kick_step_rec[k].put;
                     if (kput != last_put) {
                         extern void nv2a_pb_scan_to(uint32_t, uint32_t);
+                        test_lag();
                         LONGLONG t0 = kick_now();
                         nv2a_pb_scan_to(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
                                         XBOX_CONTIG_BASE | (kput & 0x0FFFFFFFu));
@@ -1638,6 +1673,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 /* kick_step completes them next tick, in order */
             } else if (put != last_put || (now_ms - last_put_ms) > 2000) {
                 s_fence_tick_scanned = 1;   /* RE-SoT: see the commit below */
+                s_fence_idle = put == last_put;   /* reT2T: nothing new for 2 s, see fence_exact */
                 /* Survey the segment the title just submitted, once. */
                 {
                     extern void nv2a_pb_scan(uint32_t, uint32_t);
@@ -1787,6 +1823,34 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 if (g_nv2a_ack_ev)
                     SetEvent(g_nv2a_ack_ev);
             }
+            /* RE-T2T: RESOT_KICK_WATCH=1: a fence issued but not published for
+             * 200 ms although nothing is left to scan (boot12-16: 2 s a frame). */
+            {
+                static int watch = -1;
+                static DWORD since;
+                static uint32_t said, was;
+                static unsigned lines;
+                if (watch < 0) { const char *e = getenv("RESOT_KICK_WATCH"); watch = e && atoi(e) != 0; }
+                if (watch && g_fence_mirror_count > 0 && fence_readable(g_fence_mirrors[0].device_ptr_va, 4)) {
+                    uint32_t dev = *(volatile uint32_t *)((uintptr_t)g_fence_mirrors[0].device_ptr_va + g_memory_offset);
+                    if (fence_readable(dev, 0x40)) {
+                        uint32_t next = *(volatile uint32_t *)((uintptr_t)dev + 0x2C + g_memory_offset);
+                        uint32_t ptr = *(volatile uint32_t *)((uintptr_t)dev + 0x30 + g_memory_offset);
+                        uint32_t have = fence_readable(ptr, 4) ? *(volatile uint32_t *)((uintptr_t)ptr + g_memory_offset) : 0;
+                        uint32_t k = ((uint32_t)s_kick_issued - 1u) & (KICK_STEPS - 1u);
+                        if (have == next || next != was) { was = next; since = now_ms; }
+                        else if (now_ms - since > 200 && said != next && lines++ < 12) {
+                            said = next;
+                            fprintf(stderr, "[KICKWATCH] next %X published %X; PUT %08X last scanned %08X GET %08X; kicks %ld issued %ld done;"
+                                            " newest record PUT %08X fence %X; writer %08X flags %08X\n",
+                                    next, have, put, last_put, *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET),
+                                    (long)s_kick_issued, (long)s_kick_done, s_kick_step_rec[k].put, s_kick_step_rec[k].fence[0],
+                                    *(volatile uint32_t *)((uintptr_t)dev + g_memory_offset),
+                                    *(volatile uint32_t *)((uintptr_t)dev + 8 + g_memory_offset));
+                        }
+                    }
+                }
+            }
         }
         /* RE-SoT (console run 47, lost streams): the snapshot taken at the top of
          * this tick holds the newest fence the title has ISSUED, which can be ahead
@@ -1902,8 +1966,12 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
  * at is. Zero total means the image had no TLS directory. */
 static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
 
+#ifndef RESOT_REGS_PINNED
 RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
+#endif
+#ifndef RESOT_REGS_PINNED
 RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
+#endif
 
 #ifdef RECOMP_ABI_CHECK
 /* Report a lifted function that returned without restoring ebx/esi/edi.
@@ -1982,7 +2050,9 @@ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
 
 /* Defined below, with the other guest registers. */
 extern RECOMP_TLS uint32_t g_ebp;
+#ifndef RESOT_REGS_PINNED
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
+#endif
 
 /* ---- non-local jumps ---------------------------------------------------
  *
@@ -2000,12 +2070,20 @@ typedef struct {
     jmp_buf  native;
 } recomp_jmp_slot;
 
-static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
+/* reWW: allocated on first use. 32 jmp_bufs are 6 KB, which in the TLS block put the
+ * lifted code's thread-locals past the 4 KB -mtls-size=12 reaches once this file
+ * is out of LTO (CMake RESOT_PIN_REGS); WW never calls it. */
+static RECOMP_TLS recomp_jmp_slot *s_jmp;
 static RECOMP_TLS int             s_jmp_used;
 
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
 {
     int i;
+
+    if (!s_jmp) {
+        s_jmp = (recomp_jmp_slot *)calloc(RECOMP_JMPBUF_SLOTS, sizeof *s_jmp);
+        if (!s_jmp) { fprintf(stderr, "[KERNEL] setjmp slots: out of memory\n"); abort(); }
+    }
 
     for (i = 0; i < s_jmp_used; i++)
         if (s_jmp[i].buf_va == buf_va)
@@ -2445,6 +2523,12 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
                 *(const uint32_t *)(mem + a));
     }
     fflush(stderr);
+#if defined(__SWITCH__)
+    {   /* reWW: the Switch log goes through a memory ring (main_switch.c); write it out before exiting */
+        extern void resot_log_sync(void);
+        resot_log_sync();
+    }
+#endif
     _exit(3);
     return 0;
 }
@@ -2463,10 +2547,12 @@ void xbox_WatchdogStart(void)
     /* Taken on the guest thread: g_esp is thread-local, so the watchdog has to
      * be handed the address of the one that matters rather than reading its
      * own, which is always zero. */
+#ifndef RESOT_REGS_PINNED   /* reWW: pinned registers have no address; the report shows 0 */
     s_watchdog_esp = &g_esp;
     s_watchdog_regs[0] = &g_eax; s_watchdog_regs[1] = &g_ecx;
     s_watchdog_regs[2] = &g_edx; s_watchdog_regs[3] = &g_ebx;
     s_watchdog_regs[4] = &g_esi; s_watchdog_regs[5] = &g_edi;
+#endif
     h = CreateThread(NULL, 0, xbox_watchdog_thread, NULL, 0, NULL);
     if (h)
         CloseHandle(h);
@@ -2489,6 +2575,13 @@ RECOMP_TLS uint32_t g_ebp = 0;
  * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
  * in different lifted bodies of the same guest routine. */
 RECOMP_TLS int g_df = 0;
+
+#ifdef __SWITCH__
+/* rePOP (from reGettingUp, 2026-12-29): Ryujinx 1.4 looks up a thread's name at every switch of threads, in the structure Nintendo's own library keeps where our
+ * thread-local variables lie (thread pointer + 0x46: a version, + 0x1A0: a pointer to the name), and dies when it finds something else there. Defined last, this comes
+ * first in the block: that place is always zero, a thread without a name. The console never looks. Check: devdata/tools/dbg/tlsmap.py ELF */
+RECOMP_TLS uint8_t g_tls_name_area[0x1C0] __attribute__((used, aligned(16), section(".tdata.name")));   /* CMakeLists.txt: --undefined keeps it though nobody uses it; .tdata (24 bytes otherwise) comes first whatever the link order */
+#endif
 
 /* ICALL trace ring buffer */
 volatile uint32_t g_icall_trace[16] = {0};
@@ -3017,8 +3110,6 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * Every guest thread therefore shares LastError. Give this a per-thread
          * allocation when a title is observed to care.
          */
-        #define FAKE_TLS_BLOCK_VA  0x00770000  /* image TLS data          */
-        #define FAKE_TLS_THREAD_VA 0x00770200  /* what slot 0 points at   */
         {
             DWORD tls_dir_va = *(const DWORD *)(xbe + XBE_TLS_ADDR_OFFSET);
 
@@ -3030,27 +3121,32 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 uint32_t init_size  = (data_end > data_start)
                                     ? data_end - data_start : 0;
                 uint32_t total      = ((init_size + zero_fill + 0xF) & ~0xFu) + 4;
+                /* RE-WW: 0x00770000/0x00770200 overlap WW's .data
+                 * (0x0058C800..0x0095A8DC). Allocate synthetic TLS just
+                 * like the PRCB/KTHREAD above, outside the title image. */
+                uint32_t tls_block = xbox_HeapAlloc(total, 16);
+                uint32_t tls_thread = xbox_HeapAlloc(64, 16);
+                if (!tls_block || !tls_thread)
+                    return false;
 
-                memset(XBOX_VA(FAKE_TLS_BLOCK_VA), 0, total);
-                memset(XBOX_VA(FAKE_TLS_THREAD_VA), 0, 64);
+                memset(XBOX_VA(tls_block), 0, total);
+                memset(XBOX_VA(tls_thread), 0, 64);
                 if (init_size)
-                    memcpy(XBOX_VA(FAKE_TLS_BLOCK_VA),
+                    memcpy(XBOX_VA(tls_block),
                            XBOX_VA(data_start), init_size);
 
-                MEM32_INIT(FAKE_TLS_BLOCK_VA, FAKE_TLS_THREAD_VA);
-                MEM32_INIT(XBOX_FS_BASE + 0x04, FAKE_TLS_BLOCK_VA + total);
+                MEM32_INIT(tls_block, tls_thread);
+                MEM32_INIT(XBOX_FS_BASE + 0x04, tls_block + total);
 
-                g_tls_template_va = FAKE_TLS_BLOCK_VA;
+                g_tls_template_va = tls_block;
                 g_tls_total       = total;
 
                 fprintf(stderr, "  TLS: %u-byte block at 0x%08X,"
                         " fs:[4] = 0x%08X (index will be %d)\n",
-                        total, FAKE_TLS_BLOCK_VA, FAKE_TLS_BLOCK_VA + total,
+                        total, tls_block, tls_block + total,
                         -(int)(total / 4));
             }
         }
-        #undef FAKE_TLS_BLOCK_VA
-        #undef FAKE_TLS_THREAD_VA
 
         fprintf(stderr, "  TIB: fake TIB at VA 0x%X, TLS at 0x%08X, RW data at 0x%08X\n",
                 XBOX_FS_BASE, fake_thread, fake_rwdata);

@@ -48,10 +48,9 @@ static inline int64_t qemu_clock_get_us(int type) {
     LARGE_INTEGER freq, count;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
-    /* RE-SoT (2026-12-23, from reWW clock33): whole seconds and the rest apart.
-     * count * 1000000 passes 2^63 every 5 h 7 min of a nanosecond counter; the clock
-     * then jumped back 5 hours, throttle() waited for the old time and the sound
-     * stopped for good. */
+    /* reWW: whole seconds and the rest apart. count * 1000000 passes 2^63 every 5 h 7 min
+     * of a nanosecond counter; the clock then jumped back 5 hours, throttle() waited
+     * for the old time, the sound stopped for good and DirectSound froze the game. */
     return (int64_t)(count.QuadPart / freq.QuadPart * 1000000LL
                      + count.QuadPart % freq.QuadPart * 1000000LL / freq.QuadPart);
 }
@@ -69,7 +68,9 @@ static inline int64_t qemu_clock_get_ms(int type) {
 
 #ifndef qemu_cond_timedwait
 static inline void qemu_cond_timedwait(QemuCond *c, QemuMutex *m, int ms) {
+    c->waiters++;   /* reWW: see QemuCond */
     SleepConditionVariableCS(&c->cv, &m->cs, (DWORD)ms);
+    c->waiters--;
 }
 #endif
 

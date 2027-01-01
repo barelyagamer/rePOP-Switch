@@ -1,4 +1,4 @@
-// Builds the rePOP boot splash (1280x720) from the Barely A Gamer banner art.
+// Builds the reWW boot splash (1280x720) from the Barely A Gamer banner art.
 // usage: make_splash <4.jpg> <out.png> <out.rgb>
 import Foundation
 import CoreGraphics
@@ -61,7 +61,7 @@ let purple = CGColor(srgbRed: 0.62, green: 0.45, blue: 1.0, alpha: 1)
 let glowP = CGColor(srgbRed: 0.45, green: 0.25, blue: 0.95, alpha: 0.9)
 
 // Top: what this is and who ported it.
-let (t1, w1) = text("PRINCE OF PERSIA: THE SANDS OF TIME  \u{2022}  NINTENDO SWITCH", font: "AvenirNext-Medium", size: 19, color: soft, kern: 3)
+let (t1, w1) = text("PRINCE OF PERSIA: WARRIOR WITHIN  \u{2022}  NINTENDO SWITCH", font: "AvenirNext-Medium", size: 19, color: soft, kern: 3)
 draw(t1, x: (CGFloat(W) - w1) / 2, baseline: 70)
 let (t2, w2) = text("PORTED BY", font: "AvenirNext-DemiBold", size: 30, color: purple, kern: 9)
 draw(t2, x: (CGFloat(W) - w2) / 2, baseline: 140, glow: glowP)
@@ -85,7 +85,7 @@ ctx.move(to: CGPoint(x: rowX + 19, y: by + 9)); ctx.addLine(to: CGPoint(x: rowX 
 draw(t4, x: rowX + badgeW + gap, baseline: by + 29, glow: glowP)
 
 // Small credit line.
-let (t5, w5) = text("rePOP \u{2014} based on the reSOT recompilation", font: "AvenirNext-Regular", size: 15, color: CGColor(srgbRed: 0.7, green: 0.66, blue: 0.8, alpha: 1), kern: 1)
+let (t5, w5) = text("reWW \u{2014} based on the reWW recompilation by FulGerNet", font: "AvenirNext-Regular", size: 15, color: CGColor(srgbRed: 0.7, green: 0.66, blue: 0.8, alpha: 1), kern: 1)
 draw(t5, x: (CGFloat(W) - w5) / 2, baseline: 702)
 
 let img = ctx.makeImage()!

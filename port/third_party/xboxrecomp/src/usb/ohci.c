@@ -41,8 +41,12 @@ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
 #else
 #  define OHCI_TLS __thread
 #endif
+#ifndef RESOT_REGS_PINNED
 extern OHCI_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+#endif
+#ifndef RESOT_REGS_PINNED
 extern OHCI_TLS uint32_t g_ebx, g_esi, g_edi;
+#endif
 extern OHCI_TLS uint32_t g_fs_base;
 extern uint32_t xbox_AllocThreadTib(void);
 
@@ -996,7 +1000,13 @@ static void ohci_reset(OhciController *hc, uint32_t base, int index)
  * the interrupt it has been waiting for. Repeat delivery and the transfer
  * lists come after that answer, not before it.
  */
+#ifdef RESOT_REGS_PINNED   /* reWW: saves x19..x26, sets the memory base (switch_prelude.h) */
+extern DWORD WINAPI ohci_thread(LPVOID);
+RESOT_GUEST_THREAD(ohci_thread, ohci_thread_body);
+static __attribute__((used)) DWORD WINAPI ohci_thread_body(LPVOID unused)
+#else
 static DWORD WINAPI ohci_thread(LPVOID unused)
+#endif
 {
     /* This thread calls recompiled code, so it needs what any thread running
      * recompiled code needs: its own TIB. The guest register set is already

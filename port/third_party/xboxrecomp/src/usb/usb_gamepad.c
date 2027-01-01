@@ -477,6 +477,17 @@ static void pad_live_poll(unsigned long t)
     while ((c = fgetc(f)) != EOF) {
         consumed++;
         if (c == '\n' || c == '\r') {
+#if defined(__SWITCH__)
+            /* reT2T test aid: "!..." lines are commands for the game side
+             * (target_hooks.c ret2t_live_command: memory dump, poke, hold). */
+            if (npending && pending[0] == '!') {
+                extern void ret2t_live_command(const char *line);
+                pending[npending] = 0;
+                npending = 0;
+                ret2t_live_command(pending + 1);
+                continue;
+            }
+#endif
             if (npending) {
                 char line[560];
                 /* Several lines in one read go one after another, with a
@@ -515,7 +526,15 @@ static void pad_script_apply(int pad, uint8_t *out)
 
     if (s_script_len < 0)
         pad_script_load();
-    now = (unsigned long)GetTickCount();
+    {   /* reWW test aid: RESOT_GAME_CLOCK=1 times the script by presented game
+         * frames (1/60 s each) instead of the wall clock, so a slowed-down
+         * emulator still presses the buttons at the same game moments. */
+        static int game_clock = -1;
+        extern volatile uint32_t g_resot_flip_count;
+        if (game_clock < 0) { const char *e = getenv("RESOT_GAME_CLOCK"); game_clock = e && *e == '1'; }
+        now = game_clock ? (unsigned long)((uint64_t)g_resot_flip_count * 50u / 3u)
+                         : (unsigned long)GetTickCount();
+    }
     if (!t0)
         t0 = now;
     t = now - t0;

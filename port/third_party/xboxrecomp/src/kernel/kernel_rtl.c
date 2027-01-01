@@ -189,8 +189,22 @@ ULONG __stdcall xbox_RtlCompareMemoryUlong(PVOID Source, ULONG Length, ULONG Pat
  */
 #define XBOX_CS_TABLE_SIZE 4096
 
-typedef struct {
+#if defined(__SWITCH__)
+#include <sys/lock.h>
+typedef _LOCK_RECURSIVE_T NxRMutex;     /* libnx's RMutex, by newlib's own definition: its layout has changed between versions */
+extern void rmutexLock(NxRMutex *m);
+extern _Bool rmutexTryLock(NxRMutex *m);
+extern void rmutexUnlock(NxRMutex *m);
+#endif
+typedef struct
+#if defined(__SWITCH__)
+    __attribute__((aligned(64)))    /* reT2T: neighbours are other threads' locks */
+#endif
+{
     uintptr_t        key;        /* guest critical section; 0 means free */
+#if defined(__SWITCH__)
+    NxRMutex         rm;         /* reT2T: the lock itself (cs_direct); cs then stays unused */
+#endif
     CRITICAL_SECTION cs;
     /* Who holds it, and the guest call site that took it.
      *
@@ -271,16 +285,19 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
 
     /* Shared pass first: after start-up almost every call finds an existing
      * entry, and taking the table exclusively for each of those would put a
-     * global serialisation point in front of the title's own locks. */
-    AcquireSRWLockShared(&g_cs_table_lock);
+     * global serialisation point in front of the title's own locks.
+     * reWW: without the table lock. A slot's key is never cleared and is
+     * published (release) only after its lock is initialised, so a reader that
+     * sees its key (acquire) sees a live lock; one that does not falls through
+     * to the exclusive pass. The shared rwlock it replaces took a mutex inside
+     * newlib on every guest Enter and Leave, and the title thread blocked there
+     * against the game's audio and streaming threads (Ryujinx LOCKSUM diag). */
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
         XBOX_CS_SLOT* slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
-        if (slot->key == key) { found = &slot->cs; break; }
-        if (slot->key == 0) break;
+        uintptr_t k = __atomic_load_n(&slot->key, __ATOMIC_ACQUIRE);
+        if (k == key) return &slot->cs;
+        if (k == 0) break;
     }
-    ReleaseSRWLockShared(&g_cs_table_lock);
-    if (found)
-        return found;
 
     AcquireSRWLockExclusive(&g_cs_table_lock);
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
@@ -288,7 +305,7 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
         if (slot->key == key) { found = &slot->cs; break; }
         if (slot->key == 0) {
             InitializeCriticalSection(&slot->cs);
-            slot->key = key;             /* published last: a shared reader
+            __atomic_store_n(&slot->key, key, __ATOMIC_RELEASE); /* published last: a shared reader
                                           * that sees the key sees a live
                                           * lock behind it */
             found = &slot->cs;
@@ -318,7 +335,9 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
  * pointer does not. */
 extern ptrdiff_t g_xbox_mem_offset;
 
+#ifndef RESOT_REGS_PINNED
 extern RECOMP_TLS uint32_t g_esp;
+#endif
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
 
 /* A guest backtrace, printed where the guest is standing.
@@ -350,6 +369,15 @@ static void xbox_guest_backtrace(int depth)
 
 static LONG g_cs_contention_reports;
 static LONG g_cs_enters, g_cs_leaves;
+/* reWW: the two counts above only feed the first contention reports. Counted
+ * on every guest Enter and Leave by every thread, their shared line moved
+ * between cores constantly; now only with RECOMP_CS_COUNT=1. */
+static int cs_count_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RECOMP_CS_COUNT"); on = e && *e == '1'; }
+    return on;
+}
 
 /* Which CRT lock is this?
  *
@@ -470,12 +498,58 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
     }
 }
 
+#if defined(__SWITCH__)
+/* reT2T: libnx's recursive mutex in the slot itself instead of a pthread mutex behind a pointer (six calls deep), and no owner's
+ * thread number: the mutex holds it. The diagnosis modes below keep the old lock; one start of the game uses one of the two. */
+static int cs_direct(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("RESOT_FAST_CS");
+        on = !(e && *e == '0') && !getenv("RECOMP_CS_MODE") && !getenv("RECOMP_CS_TRACE_CRT") && !getenv("RECOMP_CS_COUNT");
+    }
+    return on;
+}
+static inline XBOX_CS_SLOT *cs_slot_find(uintptr_t key)
+{
+    uint32_t i = (uint32_t)(key >> 4) % XBOX_CS_TABLE_SIZE, n;
+    for (n = 0; n < XBOX_CS_TABLE_SIZE; n++, i = (i + 1) % XBOX_CS_TABLE_SIZE) {
+        const uintptr_t k = __atomic_load_n(&g_cs_table[i].key, __ATOMIC_ACQUIRE);
+        if (k == key) return &g_cs_table[i];
+        if (!k) break;
+    }
+    return NULL;
+}
+static __attribute__((noinline, cold)) XBOX_CS_SLOT *cs_slot_make(PRTL_CRITICAL_SECTION guest)
+{
+    return guest && xbox_cs_shadow(guest) ? cs_slot_find((uintptr_t)guest) : NULL;
+}
+static __attribute__((noinline, cold)) void cs_direct_wait(XBOX_CS_SLOT *slot, PRTL_CRITICAL_SECTION guest)
+{
+    const int tell = InterlockedIncrement(&g_cs_contention_reports) <= 16;
+    if (tell)
+        fprintf(stderr, "  [CS] thread %lu waiting on guest lock 0x%08X (taken at guest 0x%08X, depth %ld)\n", GetCurrentThreadId(),
+                (uint32_t)((uintptr_t)guest - (uintptr_t)g_xbox_mem_offset), slot->owner_site, slot->depth);
+    rmutexLock(&slot->rm);
+}
+#endif
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
+#if defined(__SWITCH__)
+    if (cs_direct()) {
+        XBOX_CS_SLOT *slot = cs_slot_find((uintptr_t)CriticalSection);
+        if (__builtin_expect(!slot, 0) && !(slot = cs_slot_make(CriticalSection))) return;
+        if (__builtin_expect(!rmutexTryLock(&slot->rm), 0)) cs_direct_wait(slot, CriticalSection);
+        slot->owner_site = g_xbox_kernel_caller;
+        slot->depth++;
+        return;
+    }
+#endif
     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
     if (!cs)
         return;
-    InterlockedIncrement(&g_cs_enters);
+    if (cs_count_on()) InterlockedIncrement(&g_cs_enters);
     crt_lock_trace("take", CriticalSection);
     if (TryEnterCriticalSection(cs)) {
         xbox_cs_note_owner(cs);
@@ -523,9 +597,18 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
 
 VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
+#if defined(__SWITCH__)
+    if (cs_direct()) {
+        XBOX_CS_SLOT *slot = cs_slot_find((uintptr_t)CriticalSection);
+        if (!slot || !slot->rm.counter) return;     /* never taken */
+        slot->depth--;
+        rmutexUnlock(&slot->rm);
+        return;
+    }
+#endif
     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
     if (cs) {
-        InterlockedIncrement(&g_cs_leaves);
+        if (cs_count_on()) InterlockedIncrement(&g_cs_leaves);
         crt_lock_trace("drop", CriticalSection);
         xbox_cs_clear_owner(cs);
         LeaveCriticalSection(cs);

@@ -90,6 +90,25 @@ static NxReservation *find_reservation(uintptr_t a, size_t len)
 
 static uint8_t *page_of(NxReservation *r, uintptr_t p) { return &r->page[(p - r->base) / NX_PAGE]; }
 
+/* reWW (2026-12-16, speed): large pages for the guest's memory. The CPU maps
+ * memory through a page table; a 2 MB "block" entry covers what takes 512 small
+ * 4 KB entries, and the core's address cache (TLB, ~1000 entries) then covers the
+ * whole 64 MB of guest RAM instead of ~4 MB of it. The kernel uses block entries
+ * only where the virtual address and the physical memory behind it are both 2 MB
+ * aligned. The reservation started at any 4 KB page (console run 12: 0x3789e97000)
+ * and the backing came from memalign(4 KB): small pages only, and the lifted code
+ * (console run 12: ~70% of its samples on loads and stores of guest memory) missed
+ * the TLB on every scattered access. Now the reservation starts on a 32 MB boundary
+ * and each block's backing on a 2 MB one. RESOT_MEM_ALIGN=0: as before. */
+#define NX_BIG_ALIGN  0x200000ull    /* 2 MB: an L2 block */
+#define NX_RES_ALIGN  0x2000000ull   /* 32 MB: room for contiguous blocks */
+static int mem_align_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_MEM_ALIGN"); on = !(e && *e == '0'); }
+    return on;
+}
+
 /* One block of heap memory mapped at [base, base+size). */
 static int map_block(NxReservation *r, uintptr_t base, size_t size)
 {
@@ -100,7 +119,15 @@ static int map_block(NxReservation *r, uintptr_t base, size_t size)
         fprintf(stderr, "[MEM] out of block slots backing %p+0x%zX\n", (void *)base, size);
         return 0;
     }
-    void *src = memalign(NX_PAGE, size);
+    size_t al = mem_align_on() && !(base & (NX_BIG_ALIGN - 1)) && size >= NX_BIG_ALIGN ? NX_BIG_ALIGN : NX_PAGE;
+    void *src = memalign(al, size);
+    if (!src && al != NX_PAGE) src = memalign(al = NX_PAGE, size);
+    {
+        static unsigned told;
+        if (told++ < 8)
+            fprintf(stderr, "[MEM] block %p+0x%zX backed from %p (%s)\n", (void *)base, size, src,
+                    al == NX_BIG_ALIGN ? "2 MB aligned" : "4 KB pages");
+    }
     Handle h = INVALID_HANDLE;
     Result rc = src ? svcCreateCodeMemory(&h, src, size) : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     if (R_SUCCEEDED(rc))
@@ -227,7 +254,9 @@ static void *reserve(size_t len)
         NxReservation *r = &s_res[i];
         if (r->size) continue;
         virtmemLock();
-        void *at = virtmemFindAslr(len, 0x10000);
+        size_t extra = mem_align_on() ? NX_RES_ALIGN : 0;   /* reWW: see map_block */
+        void *at = virtmemFindAslr(len + extra, 0x10000);
+        if (at && extra) at = (void *)(((uintptr_t)at + NX_RES_ALIGN - 1) & ~(uintptr_t)(NX_RES_ALIGN - 1));
         VirtmemReservation *rv = at ? virtmemAddReservation(at, len) : NULL;
         virtmemUnlock();
         if (!rv) {
@@ -246,6 +275,60 @@ static void *reserve(size_t len)
         return at;
     }
     return MAP_FAILED;
+}
+
+/* reWW: does the guest RAM get large pages? Times reads one cache line per page
+ * over 3072 pages (192 KB of lines: cache hits; 12 MB of pages: past a 4 KB TLB's
+ * reach) in the guest RAM, then in a test block mapped on purpose with 4 KB pages
+ * (not 2 MB aligned) far above it, and unmapped again. Read only: the RAM is fresh
+ * zeros at this point. Similar numbers: no large pages. RESOT_MEM_PROBE=0: skipped. */
+enum { PROBE_LINES = 4096 };
+static double probe_ns(uintptr_t base, uint32_t pages)
+{
+    /* PROBE_LINES cache lines (256 KB: in the L2 cache, not in the L1) spread over
+     * `pages` 4 KB pages, read in a random order, each read waiting for the one
+     * before. Few pages: no TLB misses with any page size. Many pages: TLB misses
+     * with small pages only. The difference is the cost of small pages. */
+    static uint32_t off[PROBE_LINES];
+    uint32_t x = 0x12345u, v = 0, per = PROBE_LINES / pages;
+    for (uint32_t i = 0; i < PROBE_LINES; i++) {
+        uint32_t pg = i % pages, k = i / pages;
+        /* (reT2T: the line inside the page from a hash. pg * 7 put 4096 lines on 64 of the L2 cache's 2048 sets, so the many
+         * pages always missed the cache, 150 ns with any page size, and the test said nothing.) */
+        off[i] = pg * (uint32_t)NX_PAGE + (((pg * 2654435761u >> 26) + k * (64u / per)) % 64u) * 64u;
+    }
+    for (uint32_t i = PROBE_LINES - 1; i > 0; i--) {
+        x = x * 1103515245u + 12345u;
+        uint32_t j = (x >> 8) % (i + 1), t = off[i]; off[i] = off[j]; off[j] = t;
+    }
+    double best = 1e9;
+    for (int pass = 0; pass < 6; pass++) {
+        uint64_t t0 = armGetSystemTick();
+        for (uint32_t i = 0; i < PROBE_LINES; i++)
+            v = *(volatile uint32_t *)(base + off[i] + (v >> 31));
+        double ns = (double)armTicksToNs(armGetSystemTick() - t0) / PROBE_LINES;
+        if (pass && ns < best) best = ns;
+    }
+    return best;
+}
+
+static void probe_large_pages(NxReservation *r, uintptr_t ram, size_t len)
+{
+    static int done;
+    const char *e = getenv("RESOT_MEM_PROBE");
+    if (done++ || (e && *e == '0') || len < 0x1000000) return;
+    double few = probe_ns(ram, 64), many = probe_ns(ram, 4096), tf = -1, tm = -1;
+    uintptr_t t = r->base + 0x60001000ull;         /* far above the RAM, off any 2 MB line */
+    const size_t tl = 0x1000000;
+    int free_there = t + tl <= r->base + r->size;
+    for (uintptr_t p = t; free_there && p < t + tl; p += NX_PAGE) if (*page_of(r, p)) free_there = 0;
+    if (free_there && map_block(r, t, tl)) {
+        tf = probe_ns(t, 64); tm = probe_ns(t, 4096);
+        for (int i = 0; i < MAX_BLOCKS; i++)
+            if (s_blocks[i].base == t && s_blocks[i].size == tl) { unmap_block(r, &s_blocks[i]); break; }
+    }
+    fprintf(stderr, "[MEM] page test (ns/read, 64 pages -> 4096 pages): guest RAM %.1f -> %.1f, misaligned block %.1f -> %.1f\n",
+            few, many, tf, tm);
 }
 
 static NxMemfd *memfd_of(int fd)
@@ -276,6 +359,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
             m->view = (uintptr_t)addr;
             m->view_size = len;
             result = addr;
+            probe_large_pages(r, (uintptr_t)addr, len);   /* reWW */
         } else {
             errno = ENOMEM;
         }

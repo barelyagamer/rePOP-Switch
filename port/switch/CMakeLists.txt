@@ -111,7 +111,7 @@ add_library(resot_spirv_cross STATIC
 target_include_directories(resot_spirv_cross PUBLIC "${SPVC}")
 target_compile_options(resot_spirv_cross PRIVATE -O2 -w)
 
-# rePOP's shader compiler front (port/render), with the Switch's glslang and
+# reWW's shader compiler front (port/render), with the Switch's glslang and
 # no SPIRV-Tools optimiser (resot_optimize_fragment returns NULL: the
 # reference fragment path, which shader_compiler.h allows).
 add_library(resot_shader_compiler STATIC "${HOST}/src/shader_compiler_switch.cpp")
@@ -121,12 +121,15 @@ target_link_libraries(resot_shader_compiler PRIVATE glslang glslang-default-reso
 
 # ── the shared runtime, as the Android build lists it ─────────
 set(RUNTIME_SOURCES
+    # first: the lifted code's thread-locals (-mtls-size=12) must sit in the first 4 KB
+    # of the TLS block, ahead of the LTO partitions' thread-locals (RESOT_PIN_REGS build)
+    ${RT}/kernel/xbox_memory_layout.c
     ${RT}/platform/win32_compat.c
     ${RT}/kernel/kernel_path.c ${RT}/kernel/kernel_pool.c ${RT}/kernel/kernel_rtl.c
     ${RT}/kernel/kernel_memory.c ${RT}/kernel/kernel_file.c ${RT}/kernel/kernel_thread.c
     ${RT}/kernel/kernel_sync.c ${RT}/kernel/kernel_hal.c ${RT}/kernel/kernel_xbox.c
     ${RT}/kernel/kernel_ob.c ${RT}/kernel/kernel_io.c ${RT}/kernel/kernel_crypto.c
-    ${RT}/kernel/kernel_thunks.c ${RT}/kernel/kernel_bridge.c ${RT}/kernel/xbox_memory_layout.c
+    ${RT}/kernel/kernel_thunks.c ${RT}/kernel/kernel_bridge.c
     ${RT}/kernel/guest_vmem.c ${RT}/kernel/icall_feedback.c ${RT}/kernel/recomp_trace.c
     ${RT}/kernel/nv2a_pb_scan.c ${RT}/kernel/nv2a_pb_exec.c ${RT}/kernel/nv2a_vsh_interp.c
     ${RT}/kernel/nv2a_vsh_prep.c
@@ -136,11 +139,21 @@ set(RUNTIME_SOURCES
     ${RT}/usb/ohci.c ${RT}/usb/usb_gamepad.c
     ${RT}/video/video_player.c ${RT}/video/video_pump.c ${RT}/video/fb_present.c)
 
+# The surface programs prepared before the game starts: the full list when the
+# builder made one from their own game (tools/make_combiner_list.py), else the
+# programs met while playing.
+set(COMBINER_LIST "${HOST}/src/combiner_list.c")
+if(EXISTS "${RESOT_ROOT}/source/${RESOT_TARGET}/gen/combiner_list_full.inc")
+    configure_file("${RESOT_ROOT}/source/${RESOT_TARGET}/gen/combiner_list_full.inc" "${CMAKE_BINARY_DIR}/combiner_list_full.c" COPYONLY)
+    set(COMBINER_LIST "${CMAKE_BINARY_DIR}/combiner_list_full.c")
+endif()
+
 # The Switch host; the scene reader, the manual overrides and the options
 # (Android's: no JNI or SDL in it) are shared.
 set(HOST_SOURCES
     ${HOST}/src/main_switch.c
     ${HOST}/src/memory_switch.c
+    ${HOST}/src/code_blocks_switch.cpp   # the program's code and data on 2 MB pages (from renut_nx_ultimate_base)
     ${HOST}/src/mmio_switch.S
     ${HOST}/src/apu_probe_switch.c
     ${HOST}/src/mmio_direct.c
@@ -149,9 +162,10 @@ set(HOST_SOURCES
     ${HOST}/src/font_switch.c
     ${HOST}/src/menu_switch.c
     ${HOST}/src/splash_switch.c
-    ${HOST}/src/prepare_switch.c
-    ${HOST}/src/combiner_list.c
     ${HOST}/src/splash_data.S
+    ${HOST}/src/prepare_switch.c
+    ${HOST}/src/calltree_switch.c
+    ${COMBINER_LIST}
     ${HOST}/src/pgo_switch.c
     ${HOST}/src/newlib_switch.c
     ${HOST}/src/sdl_switch.c
@@ -181,11 +195,57 @@ set(RESOT_INCLUDES
 set(RESOT_GUEST_FLAGS -fwrapv -fsigned-char -ffp-contract=off -fno-strict-aliasing)
 set(RESOT_DEFINES ${RESOT_RUNTIME_DEFINE}=1 RESOT_SWITCH=1 _GNU_SOURCE
     "RESOT_DEFAULT_ASPECT=\"16:9\"")
+# reWW (2026-12-15): the guest's eax..edi and esp live in x19..x25 for good (global
+# register variables, compat/switch_prelude.h) instead of thread-locals: no copies
+# around the lifted code's calls and returns (console run 11: 11.5% of the lifted
+# code's samples were those loads and stores). Everything compiled here keeps its
+# hands off x19..x25; the libraries save and restore them like any callee-saved
+# register and never call guest code. -DRESOT_PIN_REGS=OFF: thread-locals again.
+option(RESOT_PIN_REGS "guest eax..edi/esp in x19..x25 (global register variables)" OFF)
+set(RESOT_PIN_ARG "")
+set(RESOT_PIN_FLAGS "")
+if(RESOT_PIN_REGS)
+    # reWW (pgopin26): x26 = the guest memory's base address; and only the files that
+    # touch guest registers reserve them (RESOT_PIN_FILES below, and the lifted code).
+    # The rest of the runtime, the graphics thread with it, has x19..x28 as usual
+    # (nv2a_pb_exec.c: 10% fewer loads, 14% fewer stores) and saves them like a library.
+    # 2026-12-28 (found in the Driv3r port): GCC 16.1's late-combine step can delete a store
+    # to a pinned register that a later join of several ways still reads, in builds with a
+    # profile. Off for every file that holds the guest's registers.
+    set(RESOT_PIN_FLAGS -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 -DRESOT_PIN_TU=1
+        -fno-late-combine-instructions)
+    list(APPEND RESOT_DEFINES RESOT_PIN_REGS=1)
+    set(RESOT_PIN_ARG "--pinned" "--pin-base")
+    message(STATUS "reWW: guest registers pinned to x19..x25, memory base to x26")
+endif()
 
 # The runtime and host alone: their compile errors before the long build of
 # the lifted code (ninja resot_host_check).
-add_library(resot_host_check OBJECT ${RUNTIME_SOURCES} ${HOST_SOURCES} "${GAME_DIR}/target_hooks.c")
+# reT2T: the game's own hook files, those that exist (direct_hooks.c and native_math.c come later).
+set(GAME_HOOKS "")
+foreach(f target_hooks.c direct_hooks.c native_math.c)
+    if(EXISTS "${GAME_DIR}/${f}")
+        list(APPEND GAME_HOOKS "${GAME_DIR}/${f}")
+    endif()
+endforeach()
+add_library(resot_host_check OBJECT ${RUNTIME_SOURCES} ${HOST_SOURCES} ${GAME_HOOKS})
 add_dependencies(resot_host_check resot_native_shaders)
+# The runtime files that read or write guest registers, or run guest code.
+set(RESOT_PIN_FILES
+    "${RT}/kernel/kernel_bridge.c"
+    "${RT}/kernel/xbox_memory_layout.c"
+    "${RT}/kernel/recomp_trace.c"
+    "${RT}/kernel/kernel_hal.c"
+    "${RT}/kernel/kernel_rtl.c"
+    "${RT}/kernel/kernel_sync.c"
+    "${RT}/usb/ohci.c"
+    "${RT}/apu/apu_core.c"
+    "${HOST}/src/main_switch.c"
+    ${GAME_HOOKS}
+    "${RESOT_ROOT}/port/game/recomp_manual.c")
+if(RESOT_PIN_REGS)
+    set_property(SOURCE ${RESOT_PIN_FILES} TARGET_DIRECTORY resot_host_check APPEND PROPERTY COMPILE_OPTIONS ${RESOT_PIN_FLAGS})
+endif()
 target_compile_definitions(resot_host_check PRIVATE ${RESOT_DEFINES})
 target_include_directories(resot_host_check PRIVATE ${RESOT_INCLUDES})
 target_include_directories(resot_host_check PRIVATE "${THIRD}/uam" "${SPVC}")
@@ -251,16 +311,33 @@ static inline uint32_t resot_fold_va(uint32_t a)
 {
     return (a - 0xF0000000u) < 0x04000000u ? a - 0x70000000u : a;
 }
+#ifdef RESOT_REGS_PINNED
+#define g_xbox_mem_base_ro g_pin_membase
+#else
 extern const uintptr_t g_xbox_mem_base_ro;
+#endif
 #define XBOX_PTR(addr) ((uintptr_t)resot_fold_va((uint32_t)(addr)) + g_xbox_mem_base_ro)" RECOMP_TYPES "${RECOMP_TYPES}")
+# reT2T: indirect calls in a dozen instructions (compat/icall_short.h), in all three variants of the header.
+option(RESOT_ICALL_SHORT "short indirect calls in the lifted code" ON)
+set(ICALL_SHORT "")
+if(RESOT_ICALL_SHORT)
+    set(ICALL_SHORT "\n#include \"${HOST}/compat/icall_short.h\"\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HOST}/compat/icall_short.h")
+endif()
+string(APPEND RECOMP_TYPES "${ICALL_SHORT}")
 file(WRITE "${GENHDR}/recomp_types.h" "${RECOMP_TYPES}")
 # Both variants read the base through g_xbox_mem_base_ro, declared const here
 # (defined writable in xbox_memory_layout.c, set once before any lifted code
 # runs): every guest store is volatile, and with a writable base the compiler
 # reloaded it after each store. files/engine_0008.c: 331 -> 311 KB of text.
 file(READ "${GAME_DIR}/gen/recomp_types.h" RECOMP_TYPES_PLAIN)
-string(REPLACE "${XBOX_PTR_LINE}" "extern const uintptr_t g_xbox_mem_base_ro;
+string(REPLACE "${XBOX_PTR_LINE}" "#ifdef RESOT_REGS_PINNED
+#define g_xbox_mem_base_ro g_pin_membase
+#else
+extern const uintptr_t g_xbox_mem_base_ro;
+#endif
 #define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + g_xbox_mem_base_ro)" RECOMP_TYPES_PLAIN "${RECOMP_TYPES_PLAIN}")
+string(APPEND RECOMP_TYPES_PLAIN "${ICALL_SHORT}")
 configure_file("${GAME_DIR}/gen/recomp_funcs.h" "${GENHDR}/recomp_funcs.h" COPYONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GAME_DIR}/gen/recomp_types.h")
 # Force-included first: the include guards make each file's own
@@ -298,6 +375,31 @@ if(RESOT_PLAIN_MEM)
         string(REPLACE "#define ${m}" "#define ${plain}" RECOMP_TYPES_PLAIN "${RECOMP_TYPES_PLAIN}")
     endforeach()
 endif()
+# reWW (console run 7): Direct3D/D3DX/XGraphics (18-19% of the title thread in the
+# deck fight) keep the aperture fold but lose volatile: the fold header with the
+# plain MEM forms, and localize_regs.py --label-barrier on them as on the unfolded
+# files (loops re-read memory). The MMIO-rewritten copies (Direct3D, DirectSound)
+# too: their device registers go through MMIO_R*/W* calls (compat/mmio_switch.h),
+# out-of-line functions the compiler cannot move guest accesses across.
+# -DRESOT_PLAIN_FOLD=OFF: the folded files volatile again.
+# reWW: tools/localize_regs.py --split-mem on the plain unfolded files: MEMn(reg + off)
+# as base + reg + off (one add per register value) instead of base + (uint32)(reg + off).
+# -DRESOT_SPLIT_MEM=OFF: the old form.
+option(RESOT_SPLIT_MEM "split guest reg+offset addressing in the plain lifted files" ON)
+option(RESOT_PLAIN_FOLD "plain guest memory in the folded (Direct3D/D3DX/XGraphics) lifted files" ON)
+set(GENHDR_FOLDPLAIN "${CMAKE_BINARY_DIR}/gen-headers-foldplain")
+set(RECOMP_TYPES_FOLDPLAIN "${RECOMP_TYPES}")
+foreach(m "MEM8(addr)   (*(volatile uint8_t  *)" "MEM16(addr)  (*(volatile uint16_t *)"
+          "MEM32(addr)  (*(volatile uint32_t *)" "SMEM8(addr)  (*(volatile int8_t   *)"
+          "SMEM16(addr) (*(volatile int16_t  *)" "SMEM32(addr) (*(volatile int32_t  *)"
+          "SMEM64(addr) (*(volatile int64_t  *)" "MEMF(addr)   (*(volatile float    *)"
+          "MEMD(addr)   (*(volatile double   *)")
+    string(REPLACE "(*(volatile " "(*(" plain "${m}")
+    string(REPLACE "#define ${m}" "#define ${plain}" RECOMP_TYPES_FOLDPLAIN "${RECOMP_TYPES_FOLDPLAIN}")
+endforeach()
+file(WRITE "${CMAKE_BINARY_DIR}/recomp_types_foldplain.tmp" "${RECOMP_TYPES_FOLDPLAIN}")
+configure_file("${CMAKE_BINARY_DIR}/recomp_types_foldplain.tmp" "${GENHDR_FOLDPLAIN}/recomp_types.h" COPYONLY)
+configure_file("${GAME_DIR}/gen/recomp_funcs.h" "${GENHDR_FOLDPLAIN}/recomp_funcs.h" COPYONLY)
 set(GENHDR_PLAIN "${CMAKE_BINARY_DIR}/gen-headers-plain")
 file(WRITE "${CMAKE_BINARY_DIR}/recomp_types_plain.tmp" "${RECOMP_TYPES_PLAIN}")
 configure_file("${CMAKE_BINARY_DIR}/recomp_types_plain.tmp" "${GENHDR_PLAIN}/recomp_types.h" COPYONLY)
@@ -320,6 +422,25 @@ endif()
 # frame in the heaviest area). The copies mirror gen/'s folders so their own
 # relative #include of recomp_funcs.h resolves. -DRESOT_LOCALIZE_REGS=OFF: off.
 option(RESOT_LOCALIZE_REGS "keep x86 registers in locals in lifted functions" ON)
+# Run 48 (reWW): host-replaced guest routines (see the rename block below).
+set(RESOT_HLE_RENAMES       # rePOP: the lifter wraps most hooked routines itself; these are wrapped here
+    "xdk/xgraphics/xgraphics_0000.c:sub_003CDD97")
+# reWW (2026-12-23): native routines of source/xbox-retail/native_math.c, proven to leave
+# the same guest memory and registers as the lifted body and to touch no register the body
+# does not touch, so callers keep syncing only that body's set. tools/rename_def.py renames
+# the definition alone: calls from the same file reach the native routine too.
+set(RESOT_NATIVE_RENAMES
+    "render/render_0000.c:sub_000CA9D0"    # rePOP: target_hooks.c; called from its own file only, runs the lifted body
+    "_ext/d3d8_0000.c:sub_0036CC00"        # the viewport's scale, from reT2T
+    # native_math.c, from reT2T (proven by devdata/tools/sot/nmath/run.sh)
+    "world/world_0000.c:sub_00034D80" "files/files_0000.c:sub_000E0B30" "files/files_0000.c:sub_000E0EF0" "files/files_0000.c:sub_000E16E0"
+    "files/files_0000.c:sub_000DFF90" "files/files_0000.c:sub_000E0030" "files/files_0000.c:sub_000E0150" "memory/memory_0000.c:sub_00097DD0"
+    "ai/ai_0006.c:sub_0030A5D0" "xdk/libcpmt/libcpmt_0000.c:sub_00348128" "xdk/libc/libc_0001.c:sub_003521C0" "xdk/libc/libc_0001.c:sub_0035223B"
+    "xdk/libc/libc_0001.c:sub_00352400" "xdk/libc/libc_0001.c:sub_0035244B" "_ext/d3d8_0000.c:sub_0036AC30" "_ext/d3d8_0000.c:sub_0036ADE0"
+    "xdk/xdk_0001.c:sub_00348AF2" "render/render_0000.c:sub_000D1700" "render/render_0000.c:sub_000D1530" "engine/engine_0004.c:sub_000452F0" "engine/engine_0004.c:sub_00045340")
+# reWW (2026-12-14): native routines in the MMIO-rewritten Direct3D copy
+# (localized/_ext/<file>), source/xbox-retail/target_hooks.c.
+set(RESOT_HLE_EXT_RENAMES "")
 if(RESOT_PLAIN_MEM AND NOT RESOT_LOCALIZE_REGS)
     message(FATAL_ERROR "RESOT_PLAIN_MEM needs RESOT_LOCALIZE_REGS (its label barriers keep loops reading memory)")
 endif()
@@ -333,6 +454,88 @@ if(RESOT_LOCALIZE_REGS)
     # localized/_ext/, whose parent holds recomp_funcs.h for their include.
     set(LOCALIZED_SOURCES "")
     set(LOCALIZED_FOLD "")
+    set(FOLDPLAIN_SOURCES "")
+    # reWW (console run 8 profile): tools/callsum.py lists the registers each lifted
+    # function's whole call tree can touch; a direct call to one of those syncs only
+    # them instead of all seven (localize_regs.py --call-summary). Hook targets,
+    # indirect calls and host callees keep the full sync. -DRESOT_CALL_SUMMARY=OFF: off.
+    option(RESOT_CALL_SUMMARY "sync only the registers a direct callee can touch" ON)
+    option(RESOT_PREFETCH_RULES "memory look-ahead rules in lifted loops" ON)
+    set(PF_DEP "")
+    if(RESOT_PREFETCH_RULES AND EXISTS "${GAME_DIR}/prefetch_rules.txt")
+        set(PF_DEP "${GAME_DIR}/prefetch_rules.txt")
+    endif()
+    set(CALLSUM_ARG "")
+    set(CALLSUM_DEP "")
+    if(RESOT_CALL_SUMMARY)
+        set(CALLSUM "${CMAKE_BINARY_DIR}/callsum.txt")
+        file(GLOB_RECURSE CALLSUM_GEN "${GAME_DIR}/gen/*.c")
+        set(CALLSUM_RENAMED "")
+        foreach(pair ${RESOT_HLE_RENAMES})
+            string(REGEX REPLACE "^.*:" "" fn "${pair}")
+            list(APPEND CALLSUM_RENAMED "${fn}")
+        endforeach()
+        # Native routines that run either the lifted body or a fast path touching
+        # only registers the body touches as well.
+        foreach(pair ${RESOT_HLE_EXT_RENAMES} ${RESOT_NATIVE_RENAMES})
+            string(REGEX REPLACE "^.*:" "" fn "${pair}")
+            list(APPEND CALLSUM_RENAMED "${fn}+esp")
+        endforeach()
+        add_custom_command(OUTPUT "${CALLSUM}"
+            COMMAND "${Python3_EXECUTABLE}" -I "${HOST}/tools/callsum.py" "${GAME_DIR}/gen" "${CALLSUM}" ${CALLSUM_RENAMED}
+            DEPENDS "${HOST}/tools/callsum.py" "${HOST}/tools/localize_regs.py" ${CALLSUM_GEN}
+            VERBATIM)
+        set(CALLSUM_ARG "--call-summary=${CALLSUM}")
+        set(CALLSUM_DEP "${CALLSUM}")
+    endif()
+    # reWW (ship fight): tools/xmmlive.py finds, for the whole program, which xmm
+    # registers anybody still reads after each call and return; localize_regs.py then
+    # leaves out the other stores and loads. It reads the pointers and jump tables in
+    # the player's own default.xbe; without that file the step is off.
+    # RESOT_XMM_TRAP (test builds): dropped values become marked NaNs, uses are checked.
+    option(RESOT_XMM_LIVE "leave out xmm stores nobody reads (OFF until the trap build has passed)" OFF)
+    option(RESOT_XMM_TRAP "test build: trap any use of a left-out xmm value" OFF)
+    set(RESOT_XBE_FILE "${RESOT_ROOT}/../devdata/sot-game/default.xbe" CACHE FILEPATH "default.xbe, read by tools/xmmlive.py")
+    if(RESOT_XMM_LIVE AND RESOT_CALL_SUMMARY AND EXISTS "${RESOT_XBE_FILE}")
+        set(XMMLIVE "${CMAKE_BINARY_DIR}/xmmlive.txt")
+        file(GLOB_RECURSE XMMLIVE_GEN "${GAME_DIR}/gen/*.c")
+        file(GLOB XMMLIVE_HOOKS "${GAME_DIR}/*.c" "${RESOT_ROOT}/port/game/*.c")
+        add_custom_command(OUTPUT "${XMMLIVE}"
+            COMMAND "${Python3_EXECUTABLE}" -I "${HOST}/tools/xmmlive.py" "${XMMLIVE}" --gen "${GAME_DIR}/gen"
+                    --host ${XMMLIVE_HOOKS} "${HOST}/src" "${RT}" --xbe "${RESOT_XBE_FILE}"
+            DEPENDS "${HOST}/tools/xmmlive.py" ${XMMLIVE_GEN} ${XMMLIVE_HOOKS}
+            VERBATIM)
+        set(CALLSUM_ARG ${CALLSUM_ARG} "--xmm-live=${XMMLIVE}")
+        if(RESOT_XMM_TRAP)
+            list(APPEND CALLSUM_ARG "--xmm-trap")
+        endif()
+        set(CALLSUM_DEP ${CALLSUM_DEP} "${XMMLIVE}" "${HOST}/tools/xmmlive.py")
+    else()
+        message(STATUS "xmm liveness: off")
+    endif()
+    # reWW: tools/fpdelta.py gives each function's x87 stack depth change, so the
+    # whole-function x87 rewrite (--fp-cfg) also takes functions with direct calls:
+    # the stack is written back before a call and the callee's results read after.
+    option(RESOT_FP_CALLS "fp-cfg across direct calls (tools/fpdelta.py)" ON)
+    if(RESOT_FP_CALLS)
+        set(FPDELTA "${CMAKE_BINARY_DIR}/fpdelta.txt")
+        file(GLOB_RECURSE FPDELTA_GEN "${GAME_DIR}/gen/*.c")
+        file(GLOB FPDELTA_HOST "${GAME_DIR}/*.c" "${GAME_DIR}/fp_depths.txt")
+        set(FPDELTA_NATIVE "")
+        foreach(f ${FPDELTA_HOST})
+            file(STRINGS "${f}" defs REGEX "^void sub_[0-9A-Fa-f]+\\(void\\)")
+            foreach(d ${defs})
+                string(REGEX MATCH "sub_[0-9A-Fa-f]+" fn "${d}")
+                list(APPEND FPDELTA_NATIVE "${fn}")
+            endforeach()
+        endforeach()
+        add_custom_command(OUTPUT "${FPDELTA}"
+            COMMAND "${Python3_EXECUTABLE}" -I "${HOST}/tools/fpdelta.py" "${GAME_DIR}/gen" "${FPDELTA}" ${FPDELTA_NATIVE}
+            DEPENDS "${HOST}/tools/fpdelta.py" "${HOST}/tools/fp_static.py" ${FPDELTA_GEN} ${FPDELTA_HOST}
+            VERBATIM)
+        set(CALLSUM_ARG ${CALLSUM_ARG} "--fp-deltas=${FPDELTA}")
+        set(CALLSUM_DEP ${CALLSUM_DEP} "${FPDELTA}")
+    endif()
     foreach(src ${PLAIN_SOURCES} ${FOLD_SOURCES})
         list(FIND FOLD_SOURCES "${src}" is_fold)
         file(RELATIVE_PATH rel "${GAME_DIR}/gen" "${src}")
@@ -353,11 +556,44 @@ if(RESOT_LOCALIZE_REGS)
         set(barrier_arg "")
         if(RESOT_PLAIN_MEM AND is_fold EQUAL -1)
             set(barrier_arg "--label-barrier")
+            if(RESOT_SPLIT_MEM)
+                set(barrier_arg "--label-barrier;--split-mem")
+            endif()
+            # reWW: memory look-ahead rules (source/xbox-retail/prefetch_rules.txt;
+            # -DRESOT_PREFETCH_RULES=OFF: none).
+            if(RESOT_PREFETCH_RULES AND EXISTS "${GAME_DIR}/prefetch_rules.txt")
+                list(APPEND barrier_arg "--prefetch-rules=${GAME_DIR}/prefetch_rules.txt")
+            endif()
+        endif()
+        if(RESOT_PLAIN_FOLD AND is_fold GREATER -1)
+            set(barrier_arg "--label-barrier;--keep-xbox-ptr")
+            list(APPEND FOLDPLAIN_SOURCES "${out}")
+        endif()
+        set(rename_cmd "")
+        foreach(pair ${RESOT_NATIVE_RENAMES})
+            string(REPLACE ":" ";" parts "${pair}")
+            list(GET parts 0 nrel)
+            list(GET parts 1 nfn)
+            if(nrel STREQUAL rel)
+                list(APPEND rename_cmd ${nfn})
+            endif()
+        endforeach()
+        if(rename_cmd)
+            set(rename_cmd COMMAND "${Python3_EXECUTABLE}" -I "${HOST}/tools/rename_def.py" "${out}" ${rename_cmd})
+        endif()
+        # rePOP: counters the loader shares with the file threads, one atomic step each (tools/shared_counts.py)
+        set(shared_cmd "")
+        set(SHARED_DEP "")
+        if(rel STREQUAL "base/base_0000.c" OR rel STREQUAL "memory/memory_0000.c")
+            set(shared_cmd COMMAND "${Python3_EXECUTABLE}" -I "${HOST}/tools/shared_counts.py" "${out}")
+            set(SHARED_DEP "${HOST}/tools/shared_counts.py")
         endif()
         add_custom_command(OUTPUT "${out}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${outdir}"
-            COMMAND "${Python3_EXECUTABLE}" -I "${HOST}/tools/localize_regs.py" "${src}" "${out}" ${barrier_arg} --fp-static --xmm --xmm-vec
-            DEPENDS "${src}" "${HOST}/tools/localize_regs.py" "${HOST}/tools/fp_static.py"
+            COMMAND "${Python3_EXECUTABLE}" -I "${HOST}/tools/localize_regs.py" "${src}" "${out}" ${barrier_arg} --fp-static --fp-cfg --fp-fast-round --xmm --xmm-vec ${CALLSUM_ARG} ${RESOT_PIN_ARG}
+            ${rename_cmd}
+            ${shared_cmd}
+            DEPENDS "${src}" "${HOST}/tools/localize_regs.py" "${HOST}/tools/fp_static.py" "${HOST}/tools/fix_flag_joins.py" ${CALLSUM_DEP} ${PF_DEP} ${SHARED_DEP}
             VERBATIM)
         if(is_fold GREATER -1)
             list(APPEND LOCALIZED_FOLD "${out}")
@@ -379,16 +615,53 @@ message(STATUS "lifted sources: ${FOLD_COUNT} with the aperture fold, ${PLAIN_CO
 # The link fails ("relocation truncated") if one moves past 4 KB.
 set_source_files_properties(${FOLD_SOURCES} PROPERTIES COMPILE_OPTIONS
     "-O2;-w;-fomit-frame-pointer;-fno-math-errno;-mtp=el0;-mtls-size=12;-DRECOMP_GENERATED_CODE;-include;${GENHDR}/recomp_funcs.h")
+if(FOLDPLAIN_SOURCES)
+    list(LENGTH FOLDPLAIN_SOURCES FOLDPLAIN_COUNT)
+    message(STATUS "folded lifted sources with plain memory: ${FOLDPLAIN_COUNT}")
+    set_source_files_properties(${FOLDPLAIN_SOURCES} PROPERTIES COMPILE_OPTIONS
+        "-O2;-w;-fomit-frame-pointer;-fno-math-errno;-mtp=el0;-mtls-size=12;-DRECOMP_GENERATED_CODE;-include;${GENHDR_FOLDPLAIN}/recomp_funcs.h")
+endif()
 if(PLAIN_SOURCES)
     set_source_files_properties(${PLAIN_SOURCES} PROPERTIES COMPILE_OPTIONS
         "-O2;-w;-fomit-frame-pointer;-fno-math-errno;-mtp=el0;-mtls-size=12;-DRECOMP_GENERATED_CODE;-include;${GENHDR_PLAIN}/recomp_funcs.h")
 endif()
 
+# Run 48 (reWW): guest routines replaced by host code in target_hooks.c
+# without a relift. The one lifted file that defines sub_X compiles it as
+# sub_X_gen (a macro on that file only: its own calls go straight to the
+# generated body); every other caller and the dispatch table reach the hook,
+# which falls back to sub_X_gen. "file:function", file relative to gen/.
+foreach(pair ${RESOT_HLE_RENAMES})
+    string(REPLACE ":" ";" parts "${pair}")
+    list(GET parts 0 rel)
+    list(GET parts 1 fn)
+    file(STRINGS "${GAME_DIR}/gen/${rel}" hit REGEX "^void ${fn}\\(void\\)$")
+    if(NOT hit)
+        message(FATAL_ERROR "RESOT_HLE_RENAMES: ${fn} is not defined in gen/${rel}")
+    endif()
+    if(RESOT_LOCALIZE_REGS)
+        set(src "${LOCAL_DIR}/${rel}")
+    else()
+        set(src "${GAME_DIR}/gen/${rel}")
+    endif()
+    set_property(SOURCE "${src}" APPEND PROPERTY COMPILE_DEFINITIONS "${fn}=${fn}_gen")
+endforeach()
+if(RESOT_LOCALIZE_REGS)
+    foreach(pair ${RESOT_HLE_EXT_RENAMES})
+        string(REPLACE ":" ";" parts "${pair}")
+        list(GET parts 0 file)
+        list(GET parts 1 fn)
+        set_property(SOURCE "${LOCAL_DIR}/_ext/${file}" APPEND PROPERTY COMPILE_DEFINITIONS "${fn}=${fn}_gen")
+    endforeach()
+endif()
+
+# reWW: port/game/recomp_manual.c puts a memo in front of the generated lookup.
+set_property(SOURCE "${GAME_DIR}/gen/recomp_dispatch.c" APPEND PROPERTY COMPILE_DEFINITIONS "recomp_lookup=recomp_lookup_search")
 add_executable(rePOP $<TARGET_OBJECTS:resot_host_check> ${GEN_SOURCES})
 add_dependencies(rePOP resot_native_shaders)
 target_compile_definitions(rePOP PRIVATE ${RESOT_DEFINES})
 target_include_directories(rePOP PRIVATE ${RESOT_INCLUDES})
-target_compile_options(rePOP PRIVATE ${RESOT_GUEST_FLAGS}
+target_compile_options(rePOP PRIVATE ${RESOT_GUEST_FLAGS} ${RESOT_PIN_FLAGS}
     "-include;${HOST}/compat/switch_prelude.h")
 find_library(RESOT_ZLIB NAMES z HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib" /opt/devkitpro/portlibs/switch/lib REQUIRED)
 target_link_libraries(rePOP PRIVATE
@@ -411,7 +684,12 @@ if(RESOT_MEMSTAT)
     target_compile_definitions(resot_host_check PRIVATE RESOT_MEMSTAT=1)
     target_link_options(rePOP PRIVATE "-Wl,--wrap=memcmp" "-Wl,--wrap=memcpy" "-Wl,--wrap=memmove")
 endif()
-target_link_options(rePOP PRIVATE "-Wl,-Map,${CMAKE_BINARY_DIR}/rePOP.map" "-Wl,--wrap=diagAbortWithResult" "-Wl,--wrap=nvGpuChannelGetErrorNotification" "-Wl,--wrap=nvGpuChannelGetErrorInfo" "-Wl,--wrap=nvGpuChannelKickoff" "-Wl,--wrap=nvGpuChannelAppendEntry" "-Wl,--wrap=pthread_create")
+option(RESOT_LOCKSTAT "diagnostic: the title thread's blocked lock takes" OFF)
+if(RESOT_LOCKSTAT)
+    target_compile_definitions(resot_host_check PRIVATE RESOT_LOCKSTAT=1)
+    target_link_options(rePOP PRIVATE "-Wl,--wrap=mutexLock" "-Wl,--wrap=rmutexLock")
+endif()
+target_link_options(rePOP PRIVATE "-Wl,-Map,${CMAKE_BINARY_DIR}/rePOP.map" "-Wl,--undefined=g_tls_name_area" "-Wl,--wrap=diagAbortWithResult" "-Wl,--wrap=condvarWaitTimeout" "-Wl,--wrap=nvGpuChannelGetErrorNotification" "-Wl,--wrap=nvGpuChannelGetErrorInfo" "-Wl,--wrap=nvGpuChannelKickoff" "-Wl,--wrap=nvGpuChannelAppendEntry" "-Wl,--wrap=pthread_create")
 
 # Profile-guided optimisation (the method of the Renut 360 ports,
 # renut_nx_ultimate_base docs/building.md section 4; their biggest single CPU
@@ -469,6 +747,13 @@ if(RESOT_LTO)
     set_property(SOURCE "${HOST}/src/newlib_switch.c" "${HOST}/src/sdl_gpu_deko3d.cpp"
                  TARGET_DIRECTORY resot_host_check APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
     target_link_options(rePOP PRIVATE -flto=2 -flto-partition=balanced -O2 -mtp=el0 ${RESOT_GUEST_FLAGS})
+    # reWW (2026-12-15): with RESOT_PIN_REGS the LTO build stopped at the first guest
+    # code (Ryujinx stack overflow, nested faults) while the same build without LTO ran.
+    # The files that read or write the guest registers stay out of LTO.
+    if(RESOT_PIN_REGS)
+        set_property(SOURCE ${RESOT_PIN_FILES}
+            TARGET_DIRECTORY resot_host_check APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+    endif()
     message(STATUS "reSOT: LTO of the runtime and host")
 endif()
 if(RESOT_PGO)
@@ -479,8 +764,24 @@ if(RESOT_PGO)
     message(STATUS "reSOT: PGO ${RESOT_PGO} (${RESOT_PGO_DIR})")
 endif()
 
+# reT2T diagnosis: the memory accesses of the drawing code and of the title thread's Direct3D hooks (src/memtrace_switch.c).
+option(RESOT_MEMTRACE "diagnostic: record the drawing code's memory accesses" OFF)
+if(RESOT_MEMTRACE)
+    target_sources(resot_host_check PRIVATE "${HOST}/src/memtrace_switch.c")
+    set_property(SOURCE "${HOST}/src/memtrace_switch.c" TARGET_DIRECTORY resot_host_check APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+    set_property(SOURCE "${RT}/kernel/nv2a_pb_scan.c" "${RT}/kernel/nv2a_pb_exec.c" "${RT}/kernel/nv2a_vsh_interp.c"
+                 "${HOST}/src/sdl_gpu_deko3d.cpp" "${GAME_DIR}/direct_hooks.c" "${GAME_DIR}/native_math.c"
+                 TARGET_DIRECTORY resot_host_check APPEND PROPERTY COMPILE_OPTIONS
+                 -fsanitize=thread -fno-lto -g "-include${HOST}/compat/memtrace_pre.h")
+    target_link_options(rePOP PRIVATE "-Wl,--wrap=memcmp" "-Wl,--wrap=memcpy" "-Wl,--wrap=memmove" "-Wl,--wrap=memset")
+    option(RESOT_MEMTRACE_ALL "diagnostic: the lifted code's memory accesses too" OFF)
+    if(RESOT_MEMTRACE_ALL)
+        set_property(SOURCE ${GEN_SOURCES} "${GAME_DIR}/target_hooks.c" APPEND PROPERTY COMPILE_OPTIONS -fsanitize=thread -O1 -g1 "-include${HOST}/compat/memtrace_pre.h")
+    endif()
+endif()
+
 nx_generate_nacp(OUTPUT "${CMAKE_BINARY_DIR}/rePOP.nacp"
-    NAME "rePOP" AUTHOR "Barely A Gamer (port), based on reSOT" VERSION "1.0")
+    NAME "rePOP" AUTHOR "Barely A Gamer (port), based on reSOT" VERSION "2.0")
 if(EXISTS "${HOST}/icon.jpg")
     nx_create_nro(rePOP NACP "${CMAKE_BINARY_DIR}/rePOP.nacp" ICON "${HOST}/icon.jpg")
 else()

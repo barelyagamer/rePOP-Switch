@@ -20,6 +20,10 @@ import re
 import sys
 
 ACCESS = re.compile(r'(?<![A-Za-z0-9_])(S?)MEM(8|16|32)\(')
+# reWW (console run 8 profile): `esp`, `esp + k`, `esp - k`: the guest stack.
+# These skipped neither the device check nor the aperture fold (~5 instructions
+# per push, pop and local in the Direct3D code).
+STACK_ADDR = re.compile(r'^\s*esp\s*(?:[+-]\s*(?:0x[0-9A-Fa-f]+|[0-9]+)u?\s*)?$')
 
 
 def matching_paren(s, i):
@@ -69,6 +73,15 @@ def rewrite_code(s):
         k = j
         while k < len(s) and s[k] in ' \t':
             k += 1
+        stack = STACK_ADDR.match(addr) is not None
+        if k < len(s) and s[k] == '=' and s[k + 1:k + 2] != '=' and stack:
+            # reWW: a stack slot is never a device register or in the tiled
+            # aperture: a plain store (compat/mmio_switch.h MEMn_S).
+            end = statement_end(s, k + 1)
+            value = rewrite_code(s[k + 1:end]).strip()
+            out.append('MEM%s_S(%s) = (uint%s_t)(%s)' % (width, addr, width, value))
+            i = end
+            continue
         if k < len(s) and s[k] == '=' and s[k + 1:k + 2] != '=':
             # SMEMn(addr) = v stores the same bits as MEMn(addr) = v.
             end = statement_end(s, k + 1)
@@ -79,7 +92,9 @@ def rewrite_code(s):
         if k < len(s) and (s[k:k + 2] in ('++', '--') or
                            (s[k] in '+-*/%&|^<>' and s[k + 1:k + 2] == '=')):
             raise ValueError("compound assignment to MEM%s at offset %d" % (width, k))
-        if signed:
+        if stack:
+            out.append('((%sint%s_t)MEM%s_S(%s))' % ('' if signed else 'u', width, width, addr))
+        elif signed:
             out.append('((int%s_t)MMIO_R%s(%s))' % (width, width, addr))
         else:
             out.append('MMIO_R%s(%s)' % (width, addr))
@@ -125,7 +140,24 @@ def main():
     # The copy lives in the build tree: name the header by its full path, and
     # bring in the accessors after it.
     text = include.sub('#include "%s"\n#include "mmio_switch.h"' % funcs.replace('\\', '/'), text, count=1)
+    # reWW: the newer lifter puts one-line comments inside statements
+    # (`MEM16(edi) = 0 /* seg:es */;`), which would end the code stretch
+    # before the ';'. Hold such comments as identifiers while rewriting.
+    held = []
+    def hold(m):
+        held.append(m.group(0))
+        return ' RWHELDCOMMENT%d_ ' % (len(held) - 1)
+    text = re.sub(r'/\*[^\n]*?\*/(?=[^\n]*;)', hold, text)
     body = rewrite(text)
+    # rePOP: D3D's fence wait (0x00370140) polls in a loop of its own; resot_fence_nap (target_hooks.c) lets threads
+    # other than the title's sleep there.
+    for label in ('loc_00370270',):
+        body = body.replace('%s: ;\n' % label, '%s: ;\n    { extern void resot_fence_nap(void); resot_fence_nap(); }\n' % label)
+    # rePOP: Swap waits for the flip before the last one; one fence less there, see resot_swap_slack (target_hooks.c).
+    for label in ('loc_0036C9E8', 'loc_0036CA28'):
+        body = body.replace('%s: ;\n    PUSH32(esp, 1);\n    PUSH32(esp, eax);\n' % label,
+                            '%s: ;\n    { extern uint32_t resot_swap_slack(void); eax = eax - resot_swap_slack(); }\n    PUSH32(esp, 1);\n    PUSH32(esp, eax);\n' % label, 1)
+    body = re.sub(r' ?RWHELDCOMMENT(\d+)_ ?', lambda m: ' ' + held[int(m.group(1))] + ' ', body)
     if ACCESS.search(re.sub(r'/\*.*?\*/', '', body, flags=re.S)):
         raise SystemExit("%s: a MEM*() access was left unrewritten" % src)
     open(dst, 'w', encoding='utf-8').write(

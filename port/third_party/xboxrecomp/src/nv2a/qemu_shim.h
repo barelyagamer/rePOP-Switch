@@ -108,6 +108,12 @@ typedef struct QemuMutex {
 
 typedef struct QemuCond {
     CONDITION_VARIABLE cv;
+    /* reWW: threads in qemu_cond_(timed)wait. Counted under the mutex the wait
+     * takes; every signal here is sent holding it too (the APU's d->lock), so
+     * a signal with no waiter -- a kernel call on the Switch each time
+     * (condvarWakeOne), made by the title thread for every DirectSound voice
+     * lock -- can be skipped. */
+    volatile long waiters;
 } QemuCond;
 
 typedef struct QemuThread {
@@ -129,18 +135,21 @@ static inline void qemu_mutex_unlock(QemuMutex *m) {
 
 static inline void qemu_cond_init(QemuCond *c) {
     InitializeConditionVariable(&c->cv);
+    c->waiters = 0;
 }
 static inline void qemu_cond_destroy(QemuCond *c) {
     (void)c; /* no-op on Win32 */
 }
 static inline void qemu_cond_signal(QemuCond *c) {
-    WakeConditionVariable(&c->cv);
+    if (c->waiters) WakeConditionVariable(&c->cv);
 }
 static inline void qemu_cond_broadcast(QemuCond *c) {
-    WakeAllConditionVariable(&c->cv);
+    if (c->waiters) WakeAllConditionVariable(&c->cv);
 }
 static inline void qemu_cond_wait(QemuCond *c, QemuMutex *m) {
+    c->waiters++;
     SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
+    c->waiters--;
 }
 
 /* ============================================================
@@ -375,7 +384,7 @@ static inline int64_t qemu_clock_get_ns(int type) {
     LARGE_INTEGER freq, count;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
-    /* RE-SoT (2026-12-23, from reWW clock33): no overflow of count * 1e9. */
+    /* reWW: whole seconds and the rest apart: the plain product overflows every 18 s. */
     return (int64_t)(count.QuadPart / freq.QuadPart * 1000000000LL
                      + count.QuadPart % freq.QuadPart * 1000000000LL / freq.QuadPart);
 }

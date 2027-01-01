@@ -96,7 +96,7 @@ static int ng_effect_source(uint32_t offset,uint32_t w,uint32_t h); /* RE-SoT: r
 static void hw_diag_sample(void); /* RE-SoT: shared host diagnostics, either GPU encoder. */
 void nv2a_hw_flush_present(void); /* RE-SoT: native encoder shares deferred presentation. */
 static volatile LONG s_hw_backend;
-int nv2a_hw_backend(void) { return (int)InterlockedCompareExchange(&s_hw_backend, 0, 0); }
+int nv2a_hw_backend(void) { return (int)__atomic_load_n(&s_hw_backend, __ATOMIC_ACQUIRE); }
 
 extern void *xbox_FramebufferWindowHandle(void);
 extern void  xbox_FramebufferWindowHwMode(int on);
@@ -120,12 +120,13 @@ extern int   xbox_FramebufferOverlayGet(const uint32_t **px, uint32_t *w,
  * the console, without pausing threads as the sampling profiler does. */
 enum { NG_SECT_HASH, NG_SECT_DECODE, NG_SECT_BATCH, NG_SECT_CPUDRAW, NG_SECT_CONST, NG_SECT_PRESENT,
        NG_SECT_TEX, NG_SECT_FLUSH, NG_SECT_PIPE, NG_SECT_SURF, NG_SECT_TEXFLUSH, NG_SECT_RTCHK,
-       NG_SECT_CLASSIFY, NG_SECT_GEOM, NG_SECT_COUNT };
+       NG_SECT_CLASSIFY, NG_SECT_GEOM, NG_SECT_PREP, NG_SECT_KEYS, NG_SECT_STATE, NG_SECT_ENCODE, NG_SECT_COUNT };
 #if defined(__SWITCH__)
 static uint64_t s_ng_sect[NG_SECT_COUNT][2];
 static uint64_t s_ng_sect_snap[NG_SECT_COUNT][2]; /* RE-SoT: at the last flip ([SPIKE]) */
 static uint64_t s_ng_spike_draws, s_ng_spike_meshes, s_ng_spike_upload;
 volatile uint64_t g_resot_flip_tick; /* RE-SoT: cntpct at the last flip (main_switch.c) */
+volatile uint32_t g_resot_flip_count; /* reWW: flips so far (RESOT_GAME_CLOCK test timing) */
 static inline uint64_t ng_now(void) { uint64_t v; __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(v)); return v; }
 /* RE-SoT (friend's guide, 2026-12-04): the per-draw section timers (~13 sections a
  * draw, two counter reads each) only with RESOT_PERF_SECTIONS=1; players run
@@ -213,6 +214,7 @@ typedef struct {
     float    tscale[4][4];
     uint32_t misc[4];
     float    border[4][4], border_info[4][4]; /* RE-SoT: native SDL has no custom border sampler. */
+    float    subr[8][4]; /* reWW: stage s reads a render-target rectangle in place: [2s] scale.xy offset.zw, [2s+1] half texel (stage_uv) */
 } HwPsConst;
 static int hw_shadow_receiver(const Texture *t); /* RE-SoT: shared observed caster/receiver provenance. */
 
@@ -223,6 +225,7 @@ static struct {
     int vsync, cpu_vsh;
     float aspect;                       /* shown width / height */
     float widen;                        /* host surface width multiple over 4:3 */
+    int native_wide;                    /* reT2T: the game draws for 16:9 itself (RESOT_NATIVE_WIDE): its 2D is never squeezed */
     CRITICAL_SECTION lock;
     HWND hwnd;
     ID3D11Device *dev;
@@ -373,7 +376,17 @@ static void hw_visibility_method(uint32_t method, uint32_t value, uint64_t stamp
  * interpolating them. With a widened picture (ws.x < 1) a vertex that arrives
  * with w == 1 belongs to the title's 2D: it keeps its 4:3 size around the
  * centre, unless it sits on the surface's edge (full-screen fades and
- * post-processing quads, which must keep covering everything). */
+ * post-processing quads, which must keep covering everything).
+ *
+ * reT2T: no "if", "?:" or "&&" in here, nor in the helpers of
+ * s_hw_hlsl_vsp_head that the translated programs use. On the Switch each of
+ * them became a compare into a predicate register and an instruction guarded
+ * by it, and on the console (never in an emulator) one batch of 32 vertices in
+ * some tens of thousands runs the guarded instruction with the predicate's old
+ * value: max(N.L, 0) then used the result of the game's fog start test before
+ * it, so every corner beyond 9.95 m lost its light for one picture (videos of
+ * 2026-12-25, the Labyrinth). A comparison as a number (0.0 or 1.0), min and
+ * max need no predicate, and are fewer instructions. */
 static const char s_hw_hlsl_vs_common[] =
 "cbuffer VSC : register(b0) { float4 vp; float4 fogp; float4 ws; float4 vpad; float4 cur[16];\n"
 "                             float4 c[192]; };\n"
@@ -383,19 +396,21 @@ static const char s_hw_hlsl_vs_common[] =
 "            float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3; };\n"
 "VO vs_finish(float4 p, float4 d0, float4 d1, float fog, float4 t0, float4 t1, float4 t2, float4 t3) {\n"
 "  VO o; float w = p.w; float x = p.x, y = p.y;\n"
-"  bool flat = abs(w - 1.0) < 0.0001;\n"
-"  if (ws.x != 1.0 && flat && x > ws.z && x < ws.y - ws.z)\n"
-"    x = (x - 0.5 * ws.y) * ws.x + 0.5 * ws.y;\n"
+"  float flat = float(abs(w - 1.0) < 0.0001);\n"
+"  float inside = flat * float(x > ws.z) * float(x < ws.y - ws.z);\n"
+"  x = x + inside * ((ws.x - 1.0) * (x - 0.5 * ws.y));\n"
 /* RE-SoT: HUD width is already corrected by the projection. Only translate
  * it towards its side of the screen (hw_hud_shift); ws.w is zero for other
  * batches. */
-"  if (flat) x += ws.w;\n"
+"  x = x + flat * ws.w;\n"
 /* RE-SoT: afc13cc removed the global clamp to fix eye-crossing scene
  * triangles. Depthless RGB565 shadow casters still need the old clamp:
  * both XBEs declare Z16 there but emit screen Z outside 0..65535. These
  * passes have no depth surface/test; clipping their Z erases silhouettes.
- * vp.w is set only for the independently traced caster state below. */
-"  float z = p.z * vp.z; if (vp.w > 0.5) z = saturate(z);\n"
+ * vp.w is set only for the independently traced caster state below.
+ * reT2T: the limits are 0 and 1 for them (vpad.w 0), and out of reach for
+ * everything else (vpad.w 1e30; ng_constants). */
+"  float z = min(max(p.z * vp.z, -vpad.w), 1.0 + vpad.w);\n"
 /* RE-SoT: reconstruct the homogeneous depth plane before GPU clipping.
  * Clamping screen z per vertex bends triangles crossing the eye/near plane,
  * so geometry behind the camera can occlude floors and walls in front.
@@ -408,16 +423,14 @@ static const char s_hw_hlsl_vs_common[] =
 /* A translated vertex program: this, the attribute mapping, the body from
  * nv2a_vsh_emit_hlsl, then s_hw_hlsl_vsp_tail. The helpers follow
  * nv2a_vsh_interp.c's run_ilu and fog_factor above. */
-static const char s_hw_hlsl_vsp_head[] =
+static const char s_hw_hlsl_vsp_head[] = /* reT2T: helpers without conditions, see s_hw_hlsl_vs_common */
 "struct PI { float4 a0:ATTR0; float4 a1:ATTR1; float4 a2:ATTR2; float4 a3:ATTR3;\n"
 "            float4 a4:ATTR4; float4 a5:ATTR5; float4 a6:ATTR6; float4 a7:ATTR7; };\n"
 "static const float VSH_INF = asfloat(0x7F800000);\n"
-"float vsh_rcp(float x) { return x == 0.0 ? VSH_INF : 1.0 / x; }\n"
-"float vsh_rcc(float x) {\n"
+"float vsh_rcp(float x) { return 1.0 / (x + vpad.x); }\n" /* -0 + 0 = +0: 1/0 is +infinity as on the NV2A */
+"float vsh_rcc(float x) {\n" /* 2^-64 .. 2^64, keeping the sign */
 "  float f = 1.0 / x;\n"
-"  if (abs(f) < 5.42101e-20) f = f < 0.0 ? -5.42101e-20 : 5.42101e-20;\n"
-"  if (abs(f) > 1.884467e19) f = f < 0.0 ? -1.884467e19 : 1.884467e19;\n"
-"  return f; }\n"
+"  return asfloat((asuint(f) & 0x80000000u) | asuint(min(max(abs(f), 5.4210109e-20), 1.8446744e19))); }\n"
 "float4 vsh_log(float4 cc) {\n"
 "  float ax = abs(cc.x); float4 r = cc;\n"
 "  if (ax == 0.0) { r.x = -VSH_INF; r.z = -VSH_INF; r.y = 1.0; }\n"
@@ -427,7 +440,7 @@ static const char s_hw_hlsl_vsp_head[] =
 "  float nl = max(cc.x, 0.0), nh = max(cc.y, 0.0);\n"
 "  float pw = clamp(cc.w, -127.9961, 127.9961);\n"
 "  return float4(1.0, nl, cc.x > 0.0 ? pow(nh, pw) : 0.0, 1.0); }\n"
-"int vsh_cidx(int i) { return (i < 0 || i >= 192) ? 0 : i; }\n"
+"int vsh_cidx(int i) { return int(min(uint(i), 191u)); }\n"
 "float vsh_fog(float d) {\n"
 "  if (fogp.w < 0.5) return 1.0;\n"
 "  float f; uint mode = (uint)fogp.z;\n"
@@ -579,7 +592,7 @@ static const char s_hw_hlsl[] =
 "cbuffer PSC : register(b0) {\n"
 "  uint4 cw[8]; float4 fac0[8]; float4 fac1[8];\n"
 "  uint4 ctl; uint4 atest; float4 finc0; float4 finc1; float4 fogc;\n"
-"  float4 tscale[4]; uint4 misc; float4 border[4]; float4 border_info[4]; };\n"
+"  float4 tscale[4]; uint4 misc; float4 border[4]; float4 border_info[4]; float4 subr[8]; };\n"
 "float4 ps_solid(VO i) : SV_Target { return finc0; }\n"
 "float map_in(float x, uint b) {\n"
 "  float p = max(x, 0.0); uint m = (b >> 5) & 7;\n"
@@ -613,6 +626,14 @@ static const char s_hw_hlsl[] =
 "    return float4(0, 0, 0, 0); }\n"
 "  return float4(0, 0, 0, 0); }\n"
 "float2 proj_uv(float4 tc, float4 sc) { float q = tc.w != 0.0 ? tc.w : 1.0; return tc.xy / q * sc.xy; }\n"
+/* reWW (speed): a linear texture naming a rectangle of a render target is read
+ * from the target itself (no copy): misc.y bit 4+s, subr[2s] = scale.xy offset.zw
+ * into the target, subr[2s+1].xy = half a texel; clamped to the rectangle as
+ * the copy's clamp-to-edge would be. Set only where that is exact (ng_constants). */
+"float2 stage_uv(float4 tc, uint s, float4 sc, float4 m, float4 h) {\n"
+"  float2 uv = proj_uv(tc, sc);\n"
+"  [branch] if (((misc.y >> 4u) >> s & 1u) != 0) uv = clamp(uv * m.xy + m.zw, m.zw + h.xy, m.zw + m.xy - h.xy);\n"
+"  return uv; }\n"
 /* RE-SoT: a shadow has a finite footprint. Use the sampler's Q convention:
  * Q=0 denotes affine coordinates, not an invisible receiver. Out-of-map
  * receivers must not smear the clamp-to-edge texel up a wall.
@@ -659,16 +680,16 @@ static const char s_hw_hlsl[] =
 "  if (misc.w == 1u) { i.d0.rgb = 1.0; i.d1 = 0; }\n"
 "  float4 s0 = float4(1, 1, 1, 1);\n"
 "  [branch] if (tscale[0].z > 0.5) { if (tscale[0].w > 0.5) s0 = cx0.Sample(sm0, i.t0.xyz);\n"
-"    else s0 = tx0.Sample(sm0, proj_uv(i.t0, tscale[0])); }\n"
+"    else s0 = tx0.Sample(sm0, stage_uv(i.t0, 0u, tscale[0], subr[0], subr[1])); }\n"
 "  float4 s1 = float4(1, 1, 1, 1);\n"
 "  [branch] if (tscale[1].z > 0.5) { if (tscale[1].w > 0.5) s1 = cx1.Sample(sm1, i.t1.xyz);\n"
-"    else s1 = tx1.Sample(sm1, proj_uv(i.t1, tscale[1])); }\n"
+"    else s1 = tx1.Sample(sm1, stage_uv(i.t1, 1u, tscale[1], subr[2], subr[3])); }\n"
 "  float4 s2 = float4(1, 1, 1, 1);\n"
 "  [branch] if (tscale[2].z > 0.5) { if (tscale[2].w > 0.5) s2 = cx2.Sample(sm2, i.t2.xyz);\n"
-"    else s2 = tx2.Sample(sm2, proj_uv(i.t2, tscale[2])); }\n"
+"    else s2 = tx2.Sample(sm2, stage_uv(i.t2, 2u, tscale[2], subr[4], subr[5])); }\n"
 "  float4 s3 = float4(1, 1, 1, 1);\n"
 "  [branch] if (tscale[3].z > 0.5) { if (tscale[3].w > 0.5) s3 = cx3.Sample(sm3, i.t3.xyz);\n"
-"    else s3 = tx3.Sample(sm3, proj_uv(i.t3, tscale[3])); }\n"
+"    else s3 = tx3.Sample(sm3, stage_uv(i.t3, 3u, tscale[3], subr[6], subr[7])); }\n"
 /* RE-SoT: RGB565 has implicit alpha one. Host BGRA render targets retain
  * clear alpha when the guest writes RGB only; retail alpha-tested shadow
  * receivers otherwise reject the entire map even at High quality. */
@@ -757,7 +778,7 @@ static const char s_hw_hlsl_simple[] =
 "float4 ps_simple(VO i) : SV_Target {\n"
 "  float2 uv = proj_uv(i.t0, tscale[0]);\n"
 "  float4 texel = float4(1,1,1,1);\n"
-"  [branch] if (tscale[0].z > 0.5) texel = tx0.Sample(sm0, uv);\n"
+"  [branch] if (tscale[0].z > 0.5) texel = tx0.Sample(sm0, stage_uv(i.t0, 0u, tscale[0], subr[0], subr[1]));\n"
 "  if (misc.z & 1u) texel.a = 1.0;\n" /* RE-SoT: same implicit format alpha as the generic shader. */
 /* RE-SoT: diffuse-only draws ignore texture and stale sampler borders. */
 "  if (ctl.y != 0 && (border_info[0].z != 0 || border_info[0].w != 0))\n"
@@ -928,7 +949,7 @@ static ID3DBlob *hw_compile(const char *entry, const char *target)
  * as the interpreter ps_main, which draws until the compile lands in the
  * background. RESOT_PS_TRANSLATE=0 keeps ps_main for A/B tests. */
 #include "resot_native_combiner.h"
-_Static_assert(sizeof(HwPsConst)==168*4 && offsetof(HwPsConst,ctl)==96*4 &&
+_Static_assert(sizeof(HwPsConst)==200*4 && offsetof(HwPsConst,ctl)==96*4 &&
                offsetof(HwPsConst,tscale)==116*4 && offsetof(HwPsConst,misc)==132*4 &&
                offsetof(HwPsConst,border_info)==152*4,"Pixel constant ABI changed");
 typedef struct HwTrPs {
@@ -994,11 +1015,35 @@ static volatile LONG s_render_percent;
 /* RE-SoT (Switch): the dynamic resolution's share of s_render_percent, 100 = all
  * of it (ng_dynamic_resolution). Display-sized targets only. */
 static volatile LONG s_drs_percent = 100;
+/* reWW (console run 5): the render target being sized (ng_surface sets it). WW's
+ * glow chain (8078D000 and its levels inside it, up to 808B9000) keeps the user's
+ * scale through dynamic-resolution steps: a step left soft bright bands along the
+ * screen's right/bottom edge for a camera shot (console videos; Ryujinx with
+ * RESOT_DYNAMIC_RES_WALK). The glow is a blur, so its resolution is not seen.
+ * RESOT_GLOW_DRS=1 lets it follow the steps again. */
+/* reT2T: where the glow chain's targets are (physical). Warrior Within: 0x0078D000 up to 0x008C0000.
+ * The Two Thrones: 0x00789000, the same levels in one 640x472 target (boot12..live1: 320x240 at line 0, 160x120 at 240,
+ * 80x60 at 360, 40x30 at 420, 20x15 at 450, 10x7 at 465 = 0x008ABA00). */
+#define REWW_GLOW_BASE 0x00789000u
+#define REWW_GLOW_END  0x008B0000u
+static uint32_t s_hw_scale_offset;
+static int hw_drs_exempt(void)
+{
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    static int follow = -1;
+    uint32_t o = s_hw_scale_offset & 0x0FFFFFFFu;
+    if (follow < 0) { const char *e = getenv("RESOT_GLOW_DRS"); follow = e && *e == '1'; }
+    return !follow && o >= REWW_GLOW_BASE && o < REWW_GLOW_END;
+#else
+    return 0;
+#endif
+}
 static int hw_render_percent(void)
 {
-    int p=(int)InterlockedCompareExchange(&s_render_percent,0,0);
-    int d=(int)InterlockedCompareExchange(&s_drs_percent,0,0);
-    if (p && d>0 && d<100) p=(p*d+50)/100;
+    /* reT2T: plain reads: asked several times a draw, and an exchange is an exclusive store with two barriers */
+    int p=(int)__atomic_load_n(&s_render_percent,__ATOMIC_RELAXED);
+    int d=(int)__atomic_load_n(&s_drs_percent,__ATOMIC_RELAXED);
+    if (p && d>0 && d<100 && !hw_drs_exempt()) p=(p*d+50)/100;
     return p;
 }
 /* RE-SoT: shared graphics preset controls auxiliary quality, character shadows
@@ -1012,7 +1057,7 @@ void xbox_SetPostProcessingQuality(int quality)
     if(InterlockedExchange(&s_post_quality,quality)!=quality)
         fprintf(stderr,"[VIDEO] graphics preset %d (0 debug off, 1 reduced, 2 standard, 3 full)\n",quality);
 }
-static int hw_post_quality(void) { return (int)InterlockedCompareExchange(&s_post_quality,0,0); }
+static inline int hw_post_quality(void) { return (int)__atomic_load_n(&s_post_quality,__ATOMIC_RELAXED); }
 /* RE-SoT: only proven fullscreen chains may be omitted as screen effects.
  * Auxiliary-target resolution has its own shared budget below; shadows have
  * a separate producer/consumer test and must not enter this chain registry. */
@@ -1178,6 +1223,8 @@ static int hw_init(void)
     }
     s_hw.widen = s_hw.aspect / (4.0f / 3.0f);
     if (s_hw.widen < 1.0f) s_hw.widen = 1.0f;
+    e = getenv("RESOT_NATIVE_WIDE");
+    s_hw.native_wide = e && *e == '1' && s_hw.widen > 1.0f;
 
 #if !RESOT_HW_D3D11
     /* RE-SoT (Android): the host's window already fills the screen, and the
@@ -1394,6 +1441,12 @@ static int hw_depthless_shadow(void)
  * Keep these exact variants retail-only and exclude probes.
  * LEQUAL finals need the same emission correction as ALWAYS finals; quad
  * batching does not change the material. Shared by Windows D3D11 and SDL. */
+static int hw_ww_halo_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_WW_HALO"); on = e && *e == '1'; }   /* rePOP: the later games' halos, not in this one */
+    return on;
+}
 static int hw_retail_halo_material(uint32_t w, uint32_t h, int depth)
 {
 #if RESOT_RUNTIME_RETAIL
@@ -1406,9 +1459,19 @@ static int hw_retail_halo_material(uint32_t w, uint32_t h, int depth)
         s_gpu.idx_count >= 4 && (s_gpu.idx_count & 3) == 0 &&
         t->valid && !t->cube &&
         ((t->color == 0x0C && t->width == 128 && t->height == 128) ||
-         (t->color == 0x06 && t->width == 64 && t->height == 64)) &&
+         (t->color == 0x06 && t->width == 64 && t->height == 64) ||
+         /* reWW (console run 21): the candles of the Recall altar are the same light with
+          * a 32x32 palette picture: white discs. WW's lights (alpha from the constant)
+          * are told by everything else here, whatever their picture. */
+         (s_gpu.rc.alpha_icw[0] == 0x18110000 && hw_ww_halo_on() && t->width == t->height && t->width >= 16 && t->width <= 128)) &&
         s_gpu.rc.control == 1 && s_gpu.rc.stage_program == 1 &&
-        s_gpu.rc.color_icw[0] == 0x08010000 && s_gpu.rc.alpha_icw[0] == 0x18140000 &&
+        s_gpu.rc.color_icw[0] == 0x08010000 &&
+        /* reWW: Warrior Within's halo takes its alpha from the constant (tex.a x c0.a,
+         * 0x18110000), SoT's from the diffuse colour (0x18140000); same quad, ALWAYS/LEQUAL
+         * query pair and doubled RGB. Unmatched, WW's lantern halos (constant 1,1,1 in
+         * Ryujinx halolog) clipped to white discs and showed through walls (console run 6
+         * videos). RESOT_WW_HALO=0 leaves them uncorrected. */
+        (s_gpu.rc.alpha_icw[0] == 0x18140000 || (s_gpu.rc.alpha_icw[0] == 0x18110000 && hw_ww_halo_on())) &&
         s_gpu.rc.color_ocw[0] == 0x00010C00 && s_gpu.rc.alpha_ocw[0] == 0x00000C00 &&
         s_gpu.rc.final0 == 0x0000000C && s_gpu.rc.final1 == 0x00001C80;
 #else
@@ -1439,8 +1502,22 @@ static int hw_retail_halo_probe(uint32_t w, uint32_t h, int depth, int querying)
 static float hw_halo_max_depth(void)
 {
     static int enabled = -1;
-    float scale = 1.0f, far_w = 0.0f, z_first = 0.0f, sx = 0.0f, sy = 0.0f;
+    float scale = 1.0f, far_w = 0.0f, z_first = 0.0f, sx = 0.0f, sy = 0.0f, cap = 1.5f;
     uint32_t i;
+    /* reWW (console run 22, the Recall corridor's candle niche and stands): WW's candle halos
+     * (its 0x18110000 material with a palette picture of 32 px or less) sit inside the candle
+     * holders, where the game's own LEQUAL probe finds them hidden. Pulled 1.5 units forward,
+     * probe and halo both passed, every candle's constant went to 1,1,1 and the overlapping
+     * halos added up to a white blaze. Emulator bulb3/bulb4: without the pull the niche looks
+     * as the game's own test decides. RESOT_HALO_PULL_SMALL=<units>: their pull (default 0);
+     * the lanterns' 64/128 px halos keep 1.5. */
+    static float small_cap = -1.0f;
+    if (small_cap < 0.0f) {
+        const char *e = getenv("RESOT_HALO_PULL_SMALL");
+        small_cap = e ? strtof(e, NULL) : 0.0f;
+        if (!(small_cap >= 0.0f)) small_cap = 0.0f;
+    }
+    if (s_gpu.rc.alpha_icw[0] == 0x18110000 && s_gpu.texs[0].width <= 32) cap = small_cap;
     if (enabled < 0) { const char *e = getenv("RESOT_HALO_DEPTH_PULL"); enabled = !(e && *e == '0'); }
     for (i = 0; i < s_gpu.idx_count && i < 64; i++) {
         float in[NV2A_VSH_INPUTS][4];
@@ -1453,7 +1530,8 @@ static float hw_halo_max_depth(void)
         z = o.pos[2] / 16777215.0f; w = o.pos[3];
         if (!i) { far_w = w; z_first = z; sx = o.pos[0]; sy = o.pos[1]; }
         if (!(z > 0.0f && z < 1.0f && w > 0.0f)) continue;
-        pull = w * 0.5f < 1.5f ? w * 0.5f : 1.5f;
+        pull = w * 0.5f < cap ? w * 0.5f : cap;
+        if (!(pull > 0.0f)) continue;
         target = 1.0f - (1.0f - z) * w / (w - pull);
         if (target > 0.0f && target / z < scale) scale = target / z;
     }
@@ -1593,6 +1671,42 @@ static uint32_t hw_tex_bytes(const Texture *t)
     return t->pitch * t->height;
 }
 
+#if defined(__SWITCH__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+/* reWW (perf): the texture fingerprint was one FNV chain, a word every ~4 cycles
+ * (32-bit multiply latency) -- console run 6 fight: hw_tex_hash inside
+ * ng_texture_lookup, ~3% of the executor. Same words read, same places; four
+ * CRC32C lanes (1 a cycle each) folded at the end. The value is only ever
+ * compared with one this function made earlier in the same run. */
+static inline uint32_t hw_crc_fold(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    uint64_t h = ((uint64_t)a << 32 | b) ^ (((uint64_t)c << 32 | d) * 0x9E3779B97F4A7C15ull);
+    h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
+    return (uint32_t)h;
+}
+/* n words from w, every step-th; step 1 reads 8 bytes at a time. */
+static uint32_t hw_crc_words(const uint32_t *w, uint32_t n, uint32_t step, uint32_t seed)
+{
+    uint32_t a = seed, b = 0x85EBCA6Bu ^ n, c = 0xC2B2AE35u, d = 0x27D4EB2Fu, i = 0;
+    if (step == 1) {
+        uint64_t q0, q1, q2, q3;
+        for (; i + 8 <= n; i += 8) {
+            __builtin_prefetch(w + i + 80);
+            memcpy(&q0, w + i, 8); memcpy(&q1, w + i + 2, 8); memcpy(&q2, w + i + 4, 8); memcpy(&q3, w + i + 6, 8);
+            a = __crc32cd(a, q0); b = __crc32cd(b, q1); c = __crc32cd(c, q2); d = __crc32cd(d, q3);
+        }
+    } else {
+        for (; i + 3 * step < n; i += 4 * step) {
+            a = __crc32cw(a, w[i]); b = __crc32cw(b, w[i + step]);
+            c = __crc32cw(c, w[i + 2 * step]); d = __crc32cw(d, w[i + 3 * step]);
+        }
+    }
+    for (; i < n; i += step) a = __crc32cw(a, w[i]);
+    return hw_crc_fold(a, b, c, d);
+}
+#define HW_TEX_CRC 1
+#endif
+
 static uint32_t hw_tex_hash(const Texture *t)
 {
     const uint8_t *p = (const uint8_t *)xbox_GetMemoryOffset() + t->offset;
@@ -1608,14 +1722,33 @@ static uint32_t hw_tex_hash(const Texture *t)
     if (sparse < 0) sparse = getenv("RESOT_TEX_HASH_SPARSE") != NULL;
     if (n > 32768 && !sparse) {
         uint32_t lines = n / 16, stride = lines / 512, l, k;
+#if defined(HW_TEX_CRC)
+        uint32_t ha = h, hb = 0x85EBCA6Bu ^ n, hc = 0xC2B2AE35u, hd = 0x27D4EB2Fu;
+        for (l = 0; l < lines; l += stride) {
+            const uint32_t *w = (const uint32_t *)p + (size_t)l * 16;
+            uint64_t q[8];
+            __builtin_prefetch(w + (size_t)stride * 16 * 4);   /* four lines ahead: the misses overlap */
+            memcpy(q, w, 64);
+            ha = __crc32cd(ha, q[0]); hb = __crc32cd(hb, q[1]); hc = __crc32cd(hc, q[2]); hd = __crc32cd(hd, q[3]);
+            ha = __crc32cd(ha, q[4]); hb = __crc32cd(hb, q[5]); hc = __crc32cd(hc, q[6]); hd = __crc32cd(hd, q[7]);
+        }
+        h = hw_crc_fold(ha, hb, hc, hd);
+        (void)k;
+#else
         for (l = 0; l < lines; l += stride) {
             const uint32_t *w = (const uint32_t *)p + (size_t)l * 16;
             for (k = 0; k < 16; k++) h = (h ^ w[k]) * 16777619u;
         }
+#endif
     } else
 #endif
+#if defined(HW_TEX_CRC)
+    h = hw_crc_words((const uint32_t *)p, n, step, h);
+    (void)i;
+#else
     for (i = 0; i < n; i += step)
         h = (h ^ ((const uint32_t *)p)[i]) * 16777619u;
+#endif
     if (t->palette)
         for (i = 0; i < 256; i += 8)
             h = (h ^ ((const uint32_t *)((const uint8_t *)xbox_GetMemoryOffset()
@@ -1649,6 +1782,15 @@ static int hw_palette_ok(const Texture *t)
  * also covered by the bulk/scalar Morton comparison for rectangular sizes.
  * This is a format conversion, with no target-specific guest addresses. */
 #include "nv2a_texture_upload.h"
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+static int s_hw_decode_blank; /* reWW: the last hw_decode_texture filled plain white (see there) */
+static int hw_tex_blank_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_TEX_BLANK"); on = !(e && *e == '0'); }
+    return on;
+}
+#endif
 static void hw_decode_texture(const Texture *t, uint32_t face, uint32_t *px)
 {
     uint32_t x, y;
@@ -1660,6 +1802,29 @@ static void hw_decode_texture(const Texture *t, uint32_t face, uint32_t *px)
     if (resot_decode_fast(px, mem+t->offset+face, t->width, t->height,
             t->pitch, t->color))
         return;
+#endif
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    /* reWW (perf): a format sample_tex does not know fails at every texel, so the
+     * picture is plain white whatever the bytes hold: WW's 512x512 format 0x30
+     * texture at 0x808B9000 (depth-type, likely the shadow map), changed most
+     * frames: hashed (1 MB) and decoded texel by texel (262144 sample_tex calls)
+     * each time; console run 4: hash + scalar decode ~5% of the executor.
+     * Failure there depends only on the format, the palette address and valid,
+     * never on content: one failed texel means all fail. Filled white at once,
+     * and the caller stops rehashing it (NgTexture.blank). RESOT_TEX_BLANK=0 = old. */
+    if (hw_tex_blank_on()) {
+        uint32_t first;
+        if (!sample_tex(t, face, 0, 0, &first)) {
+            static uint8_t told[256];
+            if (!told[t->color & 255]) {
+                told[t->color & 255] = 1;
+                fprintf(stderr, "[TEX] format %02X (%ux%u at %08X) is not known: drawn plain white\n", t->color, t->width, t->height, t->offset);
+            }
+            memset(px, 0xFF, (size_t)t->width * t->height * 4);
+            s_hw_decode_blank = 1;
+            return;
+        }
+    }
 #endif
     for (y = 0; y < t->height; y++) for (x = 0; x < t->width; x++) {
         uint32_t argb = 0xFFFFFFFFu;
@@ -2083,6 +2248,7 @@ static HwSurface *hw_bind_draw_state(const HwVsp *prog)
     hdr[0] = 2.0f / (float)s->w; hdr[1] = 2.0f / (float)s->h;
     hdr[2] = 1.0f / (float)hw_zmax_bits();
     hdr[3] = (float)hw_depthless_shadow(); /* RE-SoT: retain pre-afc13cc depthless caster coverage. */
+    hdr[15] = hdr[3] > 0.5f ? 0.0f : 1e30f; /* reT2T: vpad.w, the limits of z */
     hdr[4] = s_gpu.fog_param[0]; hdr[5] = s_gpu.fog_param[1];
     hdr[6] = (float)s_gpu.fog_mode; hdr[7] = s_gpu.fog_enable ? 1.0f : 0.0f;
     {
@@ -2093,7 +2259,7 @@ static HwSurface *hw_bind_draw_state(const HwVsp *prog)
          * The 3D needs nothing here: the target's hooks widen the title's
          * own projection (src/<target>/target_hooks.c). */
         int main_view = s->w == 640 && s_gpu.clip_w == 640 && s_gpu.clip_h >= 448;
-        hdr[8] = main_view && !s_hw.batch_full_width ? 1.0f / s_hw.widen : 1.0f;
+        hdr[8] = main_view && !s_hw.batch_full_width && !s_hw.native_wide ? 1.0f / s_hw.widen : 1.0f;
         /* RE-SoT: demo pause layers have already passed through the Hor+
          * projection. Undo that narrowing, rather than narrowing them again. */
         if (main_view && s_hw.batch_projected_screen)
@@ -2696,6 +2862,73 @@ static void hw_classify_screen(float left, float right, float top, float bottom)
         && right <= 320.0f + 320.0f / s_hw.widen + 0.5f)
         s_hw.batch_projected_2d = 1;
 #endif
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    /* reWW (Switch): WW's top-left HUD (health ring, sand tanks, weapon icon) is
+     * drawn through the Hor+ hook's narrowed projection (target_hooks.c), like
+     * SoT's: traced at x=107..187, y=32..136 at 16:9 (RESOT_HUD_TRACE, Ryujinx
+     * run hud1), i.e. x=37..92 in 4:3. The default rule squeezed it a second
+     * time, leaving it a quarter of the way in. Its menu and tutorial text is
+     * not narrowed (glyphs from x=55 to 564, 512x256 font sheet), so only these
+     * pieces move: flat, no depth test, blended, small textures, left of the
+     * centre in the top band of the narrowed 4:3 frame. They keep their 4:3
+     * proportions (no second squeeze) and move to the left edge (hw_hud_shift).
+     * RECOMP_HW_HUD_EDGE=0 leaves them inside the 4:3 frame.
+     * reT2T: not with native_wide: the game places its own 16:9 display, and the
+     * rule moved single title letters 80 units left ("E  Cr ate New Profile"). */
+    if (s_hw.widen > 1.0f && !s_hw.native_wide && !s_gpu.depth_test && s_gpu.blend_enable
+        && !s_hw.batch_full_width && !s_hw.batch_projected_screen
+        && s_gpu.texs[0].width <= 128 && s_gpu.texs[0].height <= 128
+        && left >= 320.0f - 320.0f / s_hw.widen - 0.5f && right <= 260.0f
+        && top >= 8.0f && bottom <= 192.0f && bottom >= top)
+        s_hw.batch_hud = -1;
+#endif
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    /* reWW (Switch): WW's screen fades (the dark fade into the ship fight's
+     * "Single Weapon Tutorial", RESOT_HUD_TRACE run fadetrace: x 80.5..560.5,
+     * y 0.5..480.5, 8x8 texture, no depth test, blended) are a full-screen panel
+     * drawn through the Hor+ hook's narrowed projection: 640/widen wide, centred,
+     * full height. The default rule squeezed it a second time, so only the middle
+     * of the picture darkened (1080 of 1920 pixels; 4:3 run p17aspect43 darkens
+     * it all). It is SoT's projected-screen case (RECOMP_HW_PROJECTED_UI, off in
+     * reWW): stretched by widen to the full width. RESOT_WIDE_FADES=0 = old. */
+    {
+        static int wide_fades = -1;
+        if (wide_fades < 0) { const char *e = getenv("RESOT_WIDE_FADES"); wide_fades = !(e && *e == '0'); }
+        if (wide_fades && s_hw.widen > 1.0f && !s_hw.native_wide && !s_gpu.depth_test && !s_hw.batch_full_width
+            && fabsf((right - left) - 640.0f / s_hw.widen) < 2.0f
+            && fabsf((left + right) * 0.5f - 320.0f) < 2.0f
+            && top <= 1.0f && bottom >= 479.0f) {
+            s_hw.batch_projected_screen = 1;
+            s_hw.batch_hud = 0;
+            s_hw.batch_projected_2d = 0;
+        }
+    }
+#endif
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    /* reWW: RESOT_HUD_TRACE=N logs the first N distinct flat-batch rectangles
+     * (pre-squeeze 640x480 units) with their state, to place WW's HUD. */
+    {
+        static int trace = -2, logged;
+        static uint32_t seen[512];
+        if (trace == -2) { const char *e = getenv("RESOT_HUD_TRACE"); trace = e ? atoi(e) : 0; }
+        if (trace > 0 && logged < trace) {
+            uint32_t key = ((uint32_t)left * 73856093u) ^ ((uint32_t)top * 19349663u) ^
+                           ((uint32_t)right * 83492791u) ^ ((uint32_t)bottom * 2654435761u) ^
+                           (s_gpu.texs[0].width << 20) ^ s_gpu.texs[0].height;
+            int i, n = logged < 512 ? logged : 512;
+            for (i = 0; i < n && seen[i] != key; i++) {}
+            if (i == n) {
+                if (logged < 512) seen[logged] = key;
+                logged++;
+                fprintf(stderr, "[HUD-TRACE] x %.1f..%.1f y %.1f..%.1f tex %ux%u fmt %02X depth %d/%d blend %d -> full %d proj %d hud %d p2d %d\n",
+                        left, right, top, bottom, s_gpu.texs[0].width, s_gpu.texs[0].height,
+                        s_gpu.texs[0].color, s_gpu.depth_test, s_gpu.depth_mask, s_gpu.blend_enable,
+                        s_hw.batch_full_width, s_hw.batch_projected_screen, s_hw.batch_hud,
+                        s_hw.batch_projected_2d);
+            }
+        }
+    }
+#endif
 }
 
 /* RE-SoT: the demo's traced final glow pass (unpaused frame 1917) and
@@ -3132,7 +3365,7 @@ static int hw_draw_program_batch(void)
      * distinguish these from smaller UI widgets. */
     s_hw.batch_full_width = s_hw.batch_projected_screen = s_hw.batch_hud = 0;
     s_hw.batch_projected_2d = 0;
-    if (s_hw.widen > 1.0f && s_gpu.clip_w == 640 && s_gpu.clip_h >= 448) {
+    if (s_hw.widen > 1.0f && !s_hw.native_wide && s_gpu.clip_w == 640 && s_gpu.clip_h >= 448) {
         float in[NV2A_VSH_INPUTS][4], lo = 1e9f, hi = -1e9f;
         float top = 1e9f, bottom = -1e9f;
         Nv2aVshOutput o;
@@ -3425,15 +3658,15 @@ static void hw_draw_batch(const Nv2aVshOutput *v, uint32_t n)
 
     {
     LARGE_INTEGER t0, t1;
-    QueryPerformanceCounter(&t0);
+    t0.QuadPart = 0;
+    if (NG_TIMING || !ng_active()) QueryPerformanceCounter(&t0);
     EnterCriticalSection(&s_hw.lock);
     if (ng_active()) {
         NG_SECT_BEGIN(NG_SECT_CPUDRAW);
         ng_draw(o, count);
         NG_SECT_END(NG_SECT_CPUDRAW);
         LeaveCriticalSection(&s_hw.lock);
-        QueryPerformanceCounter(&t1);
-        s_hw_stat_draw_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart);
+        if (t0.QuadPart) { QueryPerformanceCounter(&t1); s_hw_stat_draw_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart); }
         return;
     }
 #if RESOT_HW_D3D11

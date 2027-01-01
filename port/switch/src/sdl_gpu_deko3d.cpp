@@ -34,6 +34,15 @@
 #include <deko3d.h>
 #include <switch.h>
 extern "C" { volatile unsigned g_resot_nx_presents; }
+extern "C" { extern volatile int g_repop_gpu_try; }   // rePOP: nv2a_hw_native.inc
+// reWW memory look-ahead switch (localize_regs.py --prefetch-rules): on unless
+// RESOT_PREFETCH=0; RESOT_PF_AB=1 turns it on and off every perf window (5 s) so
+// one console run compares both in the same scenes (the "[PF]" lines).
+extern "C" { extern volatile int g_resot_native_math; void nv2a_direct_warm_set(int on);   // RESOT_SPEED_AB
+}
+extern "C" { volatile int g_resot_pf_on = 1; extern Handle g_resot_threads[64]; extern volatile unsigned g_resot_thread_count;
+              extern const char *g_resot_thread_kind[64]; extern volatile int g_resot_core3_on;
+              int resot_nx_core3_allowed(void); }
 
 #include <spirv_glsl.hpp>
 #include <uam_api.h>
@@ -82,7 +91,7 @@ void Log(const char* fmt, ...) {
 
 // A GPU that stops (a faulted command, a bad address) freezes the whole
 // console: the system's own screen shares it. Never wait on it forever: a wait
-// longer than this, or a queue in an error state, logs and ends rePOP, which
+// longer than this, or a queue in an error state, logs and ends reWW, which
 // releases the GPU channel and gives the console back.
 constexpr int64_t kGpuStallNs = 3000000000ll;
 
@@ -96,6 +105,7 @@ struct GpuStats {
         l2_flushes{0}, desc_inval{0}, code_inval{0}, textures_made{0}, samplers_made{0}, upload_kb{0},
         texture_binds{0}, uniform_binds{0}, kickoffs{0}, kickoff_entries{0}, kickoff_max{0}, inflight_waits{0},
         list_splits{0}, early_submits{0};
+    std::atomic<uint32_t> cp_kind[8]{}, cp_open_full{0}, cp_back_to_back{0}, cp_merged{0}, ring_direct{0}, ring_copied{0}, ring_waits{0}, ring_kept{0}; // reWW diag: copy passes by content, opening full barriers
     std::atomic<uint64_t> gpu_ns{0}, busy_ns{0}, wait_fence_ns{0}, wait_idle_ns{0}, wait_acquire_ns{0}, wait_split_ns{0};
     std::atomic<uint32_t> gpu_lists{0};
 } g_stats;
@@ -186,6 +196,7 @@ std::mutex g_uam_lock;     // uam is neither thread-safe nor reentrant
 // creates next (-1: uam's default, 1471). Set around SDL_CreateGPUShader by
 // nv2a_hw_native.inc's ng_vertex_compile; its own disk-cache name.
 extern "C" { __thread int g_resot_uam_banjo = -1; }
+extern "C" { int g_resot_sampler_border = 0; }   // rePOP: for the next SDL_CreateGPUSampler: 1 clear, 2 black, 3 white border; 16 across, 32 down (nv2a_hw_native.inc, ng_border_sampler)
 
 // ── heaps ──────────────────────────────────────────────────────────────────
 
@@ -499,7 +510,18 @@ std::vector<SDL_GPUTexture*> g_new_targets;
 
 struct SDL_GPUSampler { int desc = -1; uint8_t aniso = 1, lin = 0; };   // aniso/lin: GPU-SLOW reports
 
-struct SDL_GPUBuffer { Alloc mem; uint32_t size; };
+struct SDL_GPUBuffer {
+    Alloc mem; uint32_t size;
+    // reWW (RESOT_CreateGPUBufferHost): CPU-cached memory the CPU appends to
+    // directly (RESOT_RingWrite). Per sixteenth: the last command buffer that
+    // wrote into it, the lap that did, and whether this lap may write from the CPU.
+    bool host = false;
+    uint32_t last_end = 0, lap = 1;
+    uint64_t seg_serial[16] = {};
+    uint32_t seg_lap[16] = {};
+    bool seg_cpu[16] = {};
+    uint64_t seg_read[16] = {};     // the last command buffer that draws from it (RESOT_RingRead)
+};
 
 struct SDL_GPUTransferBuffer {
     uint32_t size;
@@ -557,6 +579,8 @@ struct SDL_GPUCommandBuffer {
     std::vector<DkMemBlock> uniform_chunks;
     size_t uniform_chunk = 0;
     uint32_t uniform_used = 0;
+    size_t uniform_flushed_chunk = 0;   // reWW: CPU-cached constants written back up to here
+    uint32_t uniform_flushed = 0;
     uint64_t serial = 0;
     bool open = false, in_flight = false;
     DkFence fence;
@@ -574,10 +598,34 @@ struct SDL_GPUCommandBuffer {
     // this command buffer last bound (gpu). Bound at draw time, in one call.
     DkResHandle tex_want[32] = {}, tex_gpu[32] = {};
     uint32_t tex_gpu_valid = 0;
+    // reWW (in-place rectangles, nv2a_hw_native.inc ng_subrect_texture): the
+    // open pass's colour targets, the texture slots that hold one of them, the
+    // barrier epoch of the last draw and of the last draw that read its target.
+    const SDL_GPUTexture* pass_color[DK_MAX_RENDER_TARGETS] = {};
+    const SDL_GPUTexture* tex_ptr[32] = {};   // what each fragment slot was given
+    const SDL_GPUTexture* pass_depth = nullptr;
+    uint32_t pass_ncolor = 0, self_slots = 0;
+    uint64_t draw_epoch = 0, self_epoch = 0;
     // GPU command entries this list has started since it was last handed to
     // the GPU (an estimate: each barrier, texture, uniform and shader bind
     // ends one), and the fence of the piece handed over last (SplitList).
     uint32_t splits = 0;
+    // reWW: GPU work recorded (draws, passes, clears, copies) and its count at
+    // the last full barrier. A copy pass's opening barrier is recorded only
+    // when its first copy needs one and work came after the last full barrier.
+    uint64_t work = 0, work_at_full = ~0ull;
+    bool copy_barrier = false;
+    uint32_t copy_cmds = 0;
+    // reWW (perf): a finished copy pass's full barrier, held until GPU work that
+    // could depend on it (SDL_EndGPUCopyPass); the copies' destinations
+    bool copy_pending = false; bool copy_download = false;
+    const void* copy_dst[8] = {}; uint32_t copy_ndst = 0;
+    const void* copy_src[8] = {}; uint32_t copy_nsrc = 0;   // reWW: copies since the last full barrier
+    uint32_t copy_work_since_full = 0;
+    // reT2T: the last texture upload: its texture, the levels and layers written one after another, and `work` right after it
+    const void* up_tex = nullptr; uint64_t up_mask = 0, up_work = 0;
+    uint32_t work_at_copy_end = ~0u; // reWW diag: c->work when the last copy pass ended
+    uint32_t copy_kinds = 0; // reWW diag: 1 buffer upload, 2 texture upload, 4 texture copy, 8 other
     // Pieces handed to the GPU by SplitList and not known finished, oldest
     // first, each with the ring-entry count (g_ring_entries) before it.
     static constexpr int kMaxPieces = 6;
@@ -624,11 +672,24 @@ namespace {
 std::vector<SDL_GPUCommandBuffer*> g_cmds;
 // RESOT_FRAME_DUMP (Submit): when the device was made, and the seconds asked for.
 uint64_t g_dump_start;
+// reWW test aid: RESOT_GAME_CLOCK=1 counts RESOT_FRAME_DUMP / RAM_DUMP seconds in
+// presented game frames (60 a second) instead of the wall clock.
+extern "C" volatile uint32_t g_resot_flip_count;
+static uint64_t DumpElapsedTicks()
+{
+    static int game_clock = -1;
+    if (game_clock < 0) { const char* e = std::getenv("RESOT_GAME_CLOCK"); game_clock = e && *e == '1'; }
+    if (game_clock) return armNsToTicks(uint64_t(g_resot_flip_count) * 16666667ull);
+    return armGetSystemTick() - g_dump_start;
+}
 std::vector<unsigned> g_dump_secs;
 size_t g_dump_next;
 unsigned g_dump_burst_index;   // RESOT_FRAME_DUMP_BURST: which frame of the burst, 0 = none
 unsigned g_dump_user_id, g_dump_user_k;   // Minus + L captures: which one, which frame
+extern "C" { SDL_GPUTexture* g_resot_aux_dump_tex; }   // reWW diag: ng_present's glow target, dumped with a frame
 extern "C" volatile int g_resot_dump_request;
+extern "C" { unsigned g_resot_dump_count, g_resot_dump_step, g_resot_dump_id; }   // reT2T: "!shots" (target_hooks.c), Minus + L (input_switch.c: id = the time)
+extern "C" volatile unsigned g_resot_dump_presses;   // input_switch.c
 int g_dummy_image = -1, g_dummy_sampler = -1, g_dummy_cube = -1;
 
 // ── swapchain ──────────────────────────────────────────────────────────────
@@ -639,6 +700,10 @@ Alloc g_swap_mem;
 SDL_Window* g_window;
 unsigned g_window_epoch;
 uint32_t g_swap_interval = 1;
+// reWW: the frame cap's wish (fb_present.c, any thread); the presenting thread
+// applies it before its next present. 0 = no wish.
+static std::atomic<uint32_t> g_swap_interval_want{0};
+extern "C" void resot_nx_want_swap_interval(unsigned n) { g_swap_interval_want.store(n); }
 
 void QueueIdle(const char* where) {
     DkFence f;
@@ -650,8 +715,107 @@ void QueueIdle(const char* where) {
     WaitFence(&f, where);
 }
 
+// reWW: the window calls of a present -- queueing the finished image and
+// dequeueing the next one, both binder transactions with vi -- on a helper
+// thread instead of the executor (console run 6 fight: binder and its svc
+// ~1 ms of the executor's ~17.7 ms a frame). The executor still signals the
+// present fence in queue order; the helper hands the image to the window and
+// at once dequeues the next, which the executor's next acquire takes (and
+// waits for, as it waited for the dequeue before). RESOT_PRESENT_THREAD=0: off.
+namespace present_async {
+// dk_fence.h (deko3d-src, built with this port): an Internal fence's NvFence.
+struct FenceMirror { int type; uint32_t value; uint64_t addr; volatile uint32_t* cpu; void* device; NvFence fence; };
+static_assert(sizeof(FenceMirror) <= sizeof(DkFence), "deko3d fence layout");
+std::mutex m;
+std::condition_variable cv;
+bool job, busy, next_ready, started;
+int job_slot, next_slot;
+NvFence job_fence;
+DkFence next_fence;
+uint64_t presents, prefetched, sync_acquires;
+int On() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_PRESENT_THREAD"); on = !(e && *e == '0'); }
+    return on;
+}
+void* Main(void*) {
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);   // just above the guest's threads
+    std::unique_lock<std::mutex> lk(m);
+    for (;;) {
+        cv.wait(lk, [] { return job; });
+        int slot = job_slot;
+        NvFence f = job_fence;
+        busy = true;
+        lk.unlock();
+        NvMultiFence mf = {};
+        nvMultiFenceCreate(&mf, &f);
+        if (R_FAILED(nwindowQueueBuffer(nwindowGetDefault(), slot, &mf))) Log("present thread: queue buffer %d failed", slot);
+        int next = -1;
+        DkFence nf;
+        if (g_swapchain) dkSwapchainAcquireImage(g_swapchain, &next, &nf);
+        lk.lock();
+        job = false;
+        if (next >= 0) { next_slot = next; next_fence = nf; next_ready = true; prefetched++; }
+        busy = false;
+        presents++;
+        cv.notify_all();
+    }
+    return nullptr;
+}
+// Executor, holding g_queue_lock, after the frame's commands: signal the present
+// fence; Hand() after the flush gives it to the helper.
+bool Signal(DkFence* f) {
+    if (!On() || !g_swapchain) return false;
+    if (!started) {
+        pthread_t t;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 64 * 1024);
+        started = pthread_create(&t, &a, Main, nullptr) == 0;
+        pthread_attr_destroy(&a);
+        if (!started) return false;
+        Log("present thread: window calls off the executor");
+    }
+    dkQueueSignalFence(g_queue, f, true);
+    return true;
+}
+void Hand(int slot, DkFence* f) {
+    auto* fm = reinterpret_cast<FenceMirror*>(f);
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [] { return !job && !busy; });   // the previous one is through
+    job_slot = slot;
+    job_fence = fm->fence;
+    job = true;
+    cv.notify_all();
+}
+// Executor: the next image, dequeued by the helper; -1 when there is none
+// (first frame, or the helper is off): the caller acquires as before.
+int Take(DkFence* f) {
+    if (!started) return -1;
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [] { return !job && !busy; });
+    if (!next_ready) { sync_acquires++; return -1; }
+    next_ready = false;
+    *f = next_fence;
+    return next_slot;
+}
+// Before the swapchain goes: nothing in flight, a dequeued image given back.
+void Drain() {
+    if (!started) return;
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [] { return !job && !busy; });
+    if (next_ready) {
+        NvMultiFence none = {};
+        nwindowCancelBuffer(nwindowGetDefault(), next_slot, &none);
+        next_ready = false;
+    }
+}
+}  // namespace present_async
+
 void DestroySwapchain() {
     if (!g_swapchain) return;
+    present_async::Drain();
     QueueIdle("swapchain teardown");
     dkSwapchainDestroy(g_swapchain);
     g_swapchain = nullptr;
@@ -700,6 +864,11 @@ bool CreateSwapchain(SDL_Window* window) {
     dkSwapchainMakerDefaults(&sm, g_device, nwindowGetDefault(), images, kSwapImages);
     g_swapchain = dkSwapchainCreate(&sm);
     if (!g_swapchain) return false;
+    if (g_swap_interval) {  // reWW: RESOT_SWAP_INTERVAL (see SDL_SetGPUSwapchainParameters)
+        const char* e = std::getenv("RESOT_SWAP_INTERVAL");
+        int forced = e ? std::atoi(e) : 0;
+        if (forced >= 1 && forced <= 4) g_swap_interval = uint32_t(forced);
+    }
     dkSwapchainSetSwapInterval(g_swapchain, g_swap_interval);
     Log("swapchain: %u RGBA8 images of %dx%d, swap interval %u", kSwapImages, w, h, g_swap_interval);
     return true;
@@ -813,18 +982,96 @@ void CountBarrier(DkBarrier barrier, uint32_t flags) {
 }
 
 void GpuBarrier(SDL_GPUCommandBuffer* c, DkBarrier barrier, uint32_t flags) {
+    if (barrier == DkBarrier_Full && c->copy_pending) {   // reWW: it covers the held copy barrier
+        flags |= DkInvalidateFlags_Image | DkInvalidateFlags_Shader;
+        c->copy_pending = false;
+    }
+    if (barrier == DkBarrier_Full) { c->work_at_full = c->work; c->copy_ndst = 0; c->copy_nsrc = 0; c->copy_work_since_full = 0; }   // reWW: all copies done
     CountBarrier(barrier, flags);
     c->splits++;
     dkCmdBufBarrier(c->cb, barrier, flags);
 }
 
+// reWW (perf): a descriptor cache invalidate needs no wait for idle. Slots are
+// written only when a texture or sampler is made, and a slot is given back
+// only after the GPU finished the work that used it (RetireLater), so nothing
+// in flight can read a slot whose descriptor changed. Every command buffer
+// (~2 a frame) opened with a full barrier for this alone, draining the GPU
+// between lists. RESOT_DESC_FULL_BARRIER=1 = old.
+static bool DescFullBarrier() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_DESC_FULL_BARRIER"); on = e && *e == '1'; }
+    return on != 0;
+}
+
 void Hazards(SDL_GPUCommandBuffer* c, DkBarrier barrier, uint32_t flags) {
     uint32_t d = g_desc_gen.load(), s = g_code_gen.load();
     if (d != c->desc_gen) {
-        barrier = DkBarrier_Full; flags |= DkInvalidateFlags_Descriptors; c->desc_gen = d; g_stats.desc_inval++;
+        if (DescFullBarrier()) barrier = DkBarrier_Full;
+        flags |= DkInvalidateFlags_Descriptors; c->desc_gen = d; g_stats.desc_inval++;
     }
     if (s != c->code_gen) { flags |= DkInvalidateFlags_Shader; c->code_gen = s; g_stats.code_inval++; }
-    if (barrier != DkBarrier_None || flags) { CountBarrier(barrier, flags); c->splits++; dkCmdBufBarrier(c->cb, barrier, flags); }
+    if (barrier == DkBarrier_Full && c->copy_pending) {   // reWW: it covers the held copy barrier
+        flags |= DkInvalidateFlags_Image | DkInvalidateFlags_Shader;
+        c->copy_pending = false;
+    }
+    if (barrier != DkBarrier_None || flags) {
+        if (barrier == DkBarrier_Full) { c->work_at_full = c->work; c->copy_ndst = 0; c->copy_nsrc = 0; c->copy_work_since_full = 0; }   // reWW: all copies done
+        CountBarrier(barrier, flags); c->splits++; dkCmdBufBarrier(c->cb, barrier, flags);
+    }
+}
+
+// reWW (perf): console WW fights recorded ~20 copy passes a frame right after
+// another one (a render-target snapshot, then the next batch's vertex upload),
+// each closed by its own full barrier (~65 a frame; each drains the GPU).
+// SDL_EndGPUCopyPass now holds its barrier; this emits it before any GPU work
+// that is not a copy (render passes, mipmaps, submits), and a copy whose source
+// or destination a held copy wrote emits it first (CopyHazard). Copies with
+// unrelated destinations need no order among themselves. RESOT_LAZY_COPY_BARRIER=0 = old.
+static bool LazyCopyBarrier() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_LAZY_COPY_BARRIER"); on = !(e && *e == '0'); }
+    return on != 0;
+}
+static void SettleCopies(SDL_GPUCommandBuffer* c) {
+    if (c->copy_pending) GpuBarrier(c, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+}
+// reWW: copies since the last full barrier, by what they read and wrote. A copy
+// that reads or writes what one of them wrote, or writes what one read, needs
+// that barrier first; others need no order among themselves.
+static bool CopyHazard(SDL_GPUCommandBuffer* c, const void* src, const void* dst) {
+    if (c->copy_ndst > 8 || c->copy_nsrc > 8) return true;
+    for (uint32_t i = 0; i < c->copy_ndst; i++)
+        if ((src && c->copy_dst[i] == src) || (dst && c->copy_dst[i] == dst)) return true;
+    for (uint32_t i = 0; i < c->copy_nsrc; i++)
+        if (dst && c->copy_src[i] == dst) return true;
+    return false;
+}
+static void CopyNote(SDL_GPUCommandBuffer* c, const void* src, const void* dst) {
+    if (src) { if (c->copy_nsrc < 8) c->copy_src[c->copy_nsrc++] = src; else c->copy_nsrc = 9; }
+    if (dst) { if (c->copy_ndst < 8) c->copy_dst[c->copy_ndst++] = dst; else c->copy_ndst = 9; }
+}
+
+// reWW: per-draw constants were written to CPU-uncached memory: every store
+// went out to the bus on its own (console run 4: dkCmdBufBindUniformBuffers,
+// stalled behind them, plus the copy itself, ~3% of the executor's samples). Now
+// cached, written back to memory before the GPU can see them: FlushUniforms at
+// every submit (SplitList, FlushMidway, Submit). RESOT_UNIFORM_CACHED=0 = old.
+static bool UniformCached() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_UNIFORM_CACHED"); on = !(e && *e == '0'); }
+    return on != 0;
+}
+static void FlushUniforms(SDL_GPUCommandBuffer* c) {
+    if (!UniformCached()) return;
+    while (c->uniform_flushed_chunk < c->uniform_chunks.size() && c->uniform_flushed_chunk <= c->uniform_chunk) {
+        bool current = c->uniform_flushed_chunk == c->uniform_chunk;
+        uint32_t end = current ? c->uniform_used : kUniformChunk;
+        if (end > c->uniform_flushed)
+            dkMemBlockFlushCpuCache(c->uniform_chunks[c->uniform_flushed_chunk], c->uniform_flushed, end - c->uniform_flushed);
+        if (current) { c->uniform_flushed = end; break; }
+        c->uniform_flushed_chunk++; c->uniform_flushed = 0;
+    }
 }
 
 Alloc UniformSpace(SDL_GPUCommandBuffer* c, uint32_t bytes) {
@@ -835,7 +1082,7 @@ Alloc UniformSpace(SDL_GPUCommandBuffer* c, uint32_t bytes) {
         if (c->uniform_chunk >= c->uniform_chunks.size()) {
             DkMemBlockMaker m;
             dkMemBlockMakerDefaults(&m, g_device, kUniformChunk);
-            m.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+            m.flags = (UniformCached() ? DkMemBlockFlags_CpuCached : DkMemBlockFlags_CpuUncached) | DkMemBlockFlags_GpuCached;
             c->uniform_chunks.push_back(dkMemBlockCreate(&m));
         }
     }
@@ -935,7 +1182,7 @@ std::vector<uint8_t> Dksh(const std::string& glsl, bool vertex, bool keep_file =
         }
         out = std::move(r.dksh);
     }
-    // RE-SoT (2026-12-23, from reWW): a prepared program goes into shaders.pack instead of a file of its own.
+    // reWW: a prepared program goes into shaders.pack instead of a file of its own.
     if (FILE* f = keep_file ? std::fopen(path, "wb") : nullptr) {
         std::fwrite(out.data(), 1, out.size(), f);
         std::fclose(f);
@@ -1106,7 +1353,14 @@ SDL_GPUDevice* SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID) {
     g_dump_start = armGetSystemTick();
     if (const char* e = std::getenv("RESOT_FRAME_DUMP"))
         for (const char* p = e; *p;) {
-            g_dump_secs.push_back(unsigned(std::strtoul(p, nullptr, 10)));
+            char* end = nullptr;
+            unsigned at = unsigned(std::strtoul(p, &end, 10));
+            g_dump_secs.push_back(at);
+            // reT2T: "24+2" = 24 and every 2 seconds after it (an env.txt line holds 255 characters)
+            if (end && *end == '+') {
+                unsigned step = unsigned(std::strtoul(end + 1, nullptr, 10));
+                for (int i = 1; step && i < 2000; i++) g_dump_secs.push_back(at + step * unsigned(i));
+            }
             p = std::strchr(p, ',');
             if (!p) break;
             p++;
@@ -1145,6 +1399,14 @@ bool SDL_WindowSupportsGPUSwapchainComposition(SDL_GPUDevice*, SDL_Window*, SDL_
 bool SDL_SetGPUSwapchainParameters(SDL_GPUDevice*, SDL_Window*, SDL_GPUSwapchainComposition c, SDL_GPUPresentMode mode) {
     if (c != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) return SDL_SetError("SDR only");
     g_swap_interval = mode == SDL_GPU_PRESENTMODE_VSYNC ? 1 : 0;
+    // reWW: RESOT_SWAP_INTERVAL=2 shows each frame for two refreshes (30 fps),
+    // as the Xbox game did; with RESOT_WW_REFRESH=60 the game then runs exactly
+    // as on the console (the combo test).
+    if (g_swap_interval) {
+        static int forced = -1;
+        if (forced < 0) { const char* e = std::getenv("RESOT_SWAP_INTERVAL"); forced = e ? std::atoi(e) : 0; }
+        if (forced >= 1 && forced <= 4) g_swap_interval = uint32_t(forced);
+    }
     if (g_swapchain) dkSwapchainSetSwapInterval(g_swapchain, g_swap_interval);
     return true;
 }
@@ -1181,9 +1443,17 @@ SDL_GPUTexture* SDL_CreateGPUTexture(SDL_GPUDevice*, const SDL_GPUTextureCreateI
     // copied into textures by the copy engine. Neither engine keeps a
     // compressed image consistent; it costs bandwidth, not correctness.
     if (!IsDepth(ci->format)) lm.flags |= DkImageFlags_Usage2DEngine;   // copies, blits, mipmaps
+    // RE-T2T: an image 6 to 8 rows high (of pixels, or of 4x4 blocks) gets blocks of one GOB (8 rows). deko3d picks two for it
+    // (its height times 1.5), reserves room for one (calcLevelOffset lowers it), and then writes level 0 with two
+    // (ImageInfo::fromImageView lowers it for the other levels only): every other 512 bytes land past the image, in whatever
+    // was given the memory behind it. The 64x8 rainbow of King's Road painted half of each sand tank green. Only the real chip
+    // shows it: Ryujinx keeps each image apart. Every other height comes out the same both ways (host check over all sizes).
+    if ((BlockBytes(ci->format) ? (t->h + 3) / 4 : t->h) <= 8) { lm.flags |= DkImageFlags_CustomTileSize; lm.tileSize = DkTileSize_OneGob; }
     dkImageLayoutInitialize(&t->layout, &lm);
     t->mem = HeapTake(kHeapImage, uint32_t(dkImageLayoutGetSize(&t->layout)), dkImageLayoutGetAlignment(&t->layout));
     if (!t->mem) { delete t; SDL_SetError("out of image memory"); return nullptr; }
+    static const bool image_log = std::getenv("RESOT_IMAGE_LOG") != nullptr;   // reT2T: test runs only
+    if (image_log && t->w * t->h <= 4096) Log("image %ux%u levels %u at %d:%08X size %X", t->w, t->h, t->levels, t->mem.chunk, t->mem.offset, t->mem.size);
     dkImageInitialize(&t->image, &t->layout, t->mem.block, t->mem.offset);
     if (ci->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
         std::lock_guard<std::recursive_mutex> hold(g_res_lock);
@@ -1230,6 +1500,17 @@ SDL_GPUSampler* SDL_CreateGPUSampler(SDL_GPUDevice*, const SDL_GPUSamplerCreateI
     s.lodClampMax = ci->max_lod > 0 ? ci->max_lod : 1000.0f;
     s.compareEnable = ci->enable_compare;
     s.compareOp = Compare(ci->compare_op);
+    // reT2T: the one comparing sampler reads the game's shadow map, which asks for a white border: what lies outside the
+    // map is lit. SDL has no border mode, and its nearest one drew the shadow on along the map's edge.
+    if (ci->enable_compare) {
+        for (int i = 0; i < 3; i++) s.wrapMode[i] = DkWrapMode_ClampToBorder;
+        for (int i = 0; i < 4; i++) s.borderColor[i].value_f = 1.0f;
+    }
+    if (const int b = g_resot_sampler_border) {   // rePOP
+        if (b & 16) s.wrapMode[0] = DkWrapMode_ClampToBorder;
+        if (b & 32) s.wrapMode[1] = DkWrapMode_ClampToBorder;
+        for (int i = 0; i < 4; i++) s.borderColor[i].value_f = (b & 15) == 3 || (i == 3 && (b & 15) == 2) ? 1.0f : 0.0f;
+    }
     s.maxAnisotropy = ci->enable_anisotropy ? std::max(1.0f, ci->max_anisotropy) : 1.0f;
     auto* out = new SDL_GPUSampler();
     out->aniso = uint8_t(std::min(16.0f, s.maxAnisotropy));
@@ -1255,6 +1536,111 @@ SDL_GPUBuffer* SDL_CreateGPUBuffer(SDL_GPUDevice*, const SDL_GPUBufferCreateInfo
     b->mem = HeapTake(kHeapBuffer, ci->size, 256);
     if (!b->mem) { delete b; SDL_SetError("out of buffer memory"); return nullptr; }
     return b;
+}
+
+// reWW: the native renderer's vertex and index rings, appended every draw run.
+// Each run was staged and copied by the GPU (one copy pass, and its full barrier,
+// per run: ~20 a frame in a WW fight, GPU-bound on the console). Now the CPU
+// writes the run straight into the ring (the same one memcpy and cache clean
+// Stage did) and no copy pass is recorded. Safe because: a part of the ring is
+// rewritten only after the command buffer that last used it completed (waited
+// for here if not, which a 16 MB ring makes rare); a part last used by the
+// command buffer being recorded falls back to the GPU copy for the whole lap;
+// the GPU L2 is invalidated at each command buffer's start and the caller starts
+// every run on a fresh 256-byte line, so no stale line is ever read.
+// RESOT_HOST_RING=0 = old (GPU copies).
+//
+// 2026-12-26: "last used" was only "last written". The renderer draws a mesh that has not changed again from where an earlier
+// frame left it (its geometry cache), which left no mark here: when the ring started over, the CPU wrote across meshes the frames
+// in flight were still to draw, and a part of a figure was stretched over the whole picture for one frame (save 16_1685, the Prince's
+// waistcloth while the camera is close). RESOT_RingRead marks those draws; a part still being read is filled by the GPU, in
+// order, for that lap. It rarely comes to that: ng_queue_reserve stores such meshes afresh in a lap's last quarter.
+// RESOT_RING_READS=0: as before; RESOT_RING_WATCH=1: counts and names every write over bytes a pending draw reads.
+static bool HostRingOn() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_HOST_RING"); on = !(e && *e == '0'); }
+    return on != 0;
+}
+static bool RingReadsOn() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_RING_READS"); on = !(e && *e == '0'); }
+    return on != 0;
+}
+struct RingReadRange { uint64_t serial; const SDL_GPUBuffer* b; uint32_t lo, hi; };
+static RingReadRange g_ring_read[8192];
+static uint32_t g_ring_read_n;
+static bool RingWatchOn() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_RING_WATCH"); on = e && *e == '1'; }
+    return on != 0;
+}
+// A draw of this command buffer reads these bytes of the ring.
+extern "C" void RESOT_RingRead(SDL_GPUCommandBuffer* c, SDL_GPUBuffer* b, Uint32 off, Uint32 bytes) {
+    if (!c || !b || !b->host || !bytes || off >= b->size) return;
+    uint32_t seg = (b->size + 15) / 16, last = (off + bytes - 1) / seg;
+    for (uint32_t s = off / seg; s <= last && s < 16; s++) b->seg_read[s] = c->serial;
+    if (RingWatchOn()) g_ring_read[g_ring_read_n++ & 8191u] = {c->serial, b, off, off + bytes};
+}
+static void RingWatch(const SDL_GPUBuffer* b, uint32_t off, uint32_t bytes) {
+    static uint32_t writes, bad, told;
+    uint64_t done, worst = 0; uint32_t n = 0;
+    PollFences();
+    { std::lock_guard<std::recursive_mutex> hold(g_res_lock); done = g_completed; }
+    for (const RingReadRange& r : g_ring_read)
+        if (r.b == b && r.serial > done && r.lo < off + bytes && off < r.hi) { n++; worst = std::max(worst, r.serial); }
+    writes++;
+    if (n) {
+        bad++;
+        if (told++ < 60) Log("[RING] %u bytes at %u (lap %u) written over %u meshes still to be drawn (command buffer %llu, done %llu)",
+                             bytes, off, b->lap, n, (unsigned long long)worst, (unsigned long long)done);
+    }
+    if (writes % 20000 == 0) Log("[RING] %u writes by the CPU, %u of them over meshes still to be drawn", writes, bad);
+}
+extern "C" SDL_GPUBuffer* RESOT_CreateGPUBufferHost(Uint32 size) {
+    if (!HostRingOn() || !size) return nullptr;
+    auto* b = new SDL_GPUBuffer();
+    b->size = size;
+    b->mem = HeapTake(kHeapTransfer, size, 256);
+    if (!b->mem) { delete b; return nullptr; }
+    b->host = true;
+    Log("host-written geometry ring: %u KB", size >> 10);
+    return b;
+}
+extern "C" bool RESOT_RingWrite(SDL_GPUCommandBuffer* c, SDL_GPUBuffer* b, Uint32 off, const void* data, Uint32 bytes) {
+    if (!c || !b || !b->host || !bytes || off > b->size || bytes > b->size - off) return false;
+    if (off < b->last_end) b->lap++;
+    b->last_end = off + bytes;
+    uint32_t seg = (b->size + 15) / 16, first = off / seg, last = (off + bytes - 1) / seg;
+    bool cpu = true;
+    for (uint32_t s = first; s <= last && s < 16; s++) {
+        if (b->seg_lap[s] != b->lap) {          // first write into this part this lap
+            uint64_t need = b->seg_serial[s];
+            b->seg_cpu[s] = need != c->serial;
+            if (need && need != c->serial) {
+                uint64_t done;
+                PollFences();
+                { std::lock_guard<std::recursive_mutex> hold(g_res_lock); done = g_completed; }
+                if (need > done) { g_stats.ring_waits++; QueueIdle("geometry ring reuse"); PollFences(); }
+            }
+            if (b->seg_read[s] && b->seg_cpu[s] && RingReadsOn()) {
+                uint64_t done;
+                PollFences();
+                { std::lock_guard<std::recursive_mutex> hold(g_res_lock); done = g_completed; }
+                if (b->seg_read[s] > done) { b->seg_cpu[s] = false; g_stats.ring_kept++; }
+            }
+            b->seg_lap[s] = b->lap;
+        }
+        b->seg_serial[s] = c->serial;
+        cpu = cpu && b->seg_cpu[s];
+    }
+    if (!cpu) { g_stats.ring_copied++; return false; }
+    if (RingWatchOn()) RingWatch(b, off, bytes);
+    uint8_t* dst = b->mem.cpu() + off;
+    std::memcpy(dst, data, bytes);
+    armDCacheFlush(dst, bytes);
+    g_stats.ring_direct++;
+    g_stats.upload_kb += bytes >> 10;
+    return true;
 }
 
 void SDL_ReleaseGPUBuffer(SDL_GPUDevice*, SDL_GPUBuffer* b) {
@@ -1370,7 +1756,7 @@ static void* SrcPreloadMain(void*) {
     size_t bytes = 0;
     u64 t0 = armGetSystemTick();
     bool ok = false;
-    const unsigned packed = PackLoad(bytes);   // RE-SoT (2026-12-23): shaders.pack first, files win
+    const unsigned packed = PackLoad(bytes);
     if (DIR* d = opendir("shadercache")) {
         ok = true;
         while (struct dirent* e = readdir(d)) {
@@ -1391,7 +1777,7 @@ static void* SrcPreloadMain(void*) {
             bytes += data.size();
             files++;
             std::lock_guard<std::mutex> hold(s_src_mem_lock);
-            s_src_mem[std::make_pair((uint64_t)key, kind == 'v')] = std::move(data);
+            s_src_mem.emplace(std::make_pair((uint64_t)key, kind == 'v'), std::move(data));
         }
         closedir(d);
     }
@@ -1423,19 +1809,21 @@ static SDL_GPUShader* SrcShaderFromBytes(const uint8_t* p, size_t size, bool ver
     return MakeShader(dksh, vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT, h.cube_slots,
                       h.flat_slots);
 }
-// RE-SoT (2026-12-23, ported from reWW): first-run shader preparation
-// (prepare_switch.c). Blocks until the source-cache index is in memory, so a key
-// it lacks is a real miss.
+// reWW: first-run shader preparation (prepare_switch.c). Blocks until the
+// source-cache index is in memory, so a key it lacks is a real miss.
+extern "C" int resot_nx_drs_percent(void);
+extern "C" int resot_nx_drs_prev(void);
+extern "C" uint32_t resot_nx_drs_age(void);
 extern "C" void resot_dk_src_cache_wait(void) {
     SrcPreloadStart();
     while (s_src_mem_state.load() == 1) svcSleepThread(2000000ll);
 }
-// shadercache/shaders.pack holds every prepared program in one file: reading
-// hundreds back as single files took ~3 ms each at every boot. "RSPACK1" + NUL,
-// then records of {key, vertex, size, checksum, 0} and the bytes of a src1-*.bin.
-// Records are only appended; a record cut off by a crash or a power-off ends the
-// file there and is written over by the next one. The same key again: the later
-// record wins. Programs compiled while playing still go to src1-*.bin files.
+// reWW: shadercache/shaders.pack holds every prepared program in one file (about
+// 900 for this game): reading them back as single files took ~3 ms each at every
+// boot. "RSPACK1" + NUL, then records of {key, vertex, size, checksum, 0} and the
+// bytes of a src1-*.bin. Records are only appended; a record cut off by a crash or
+// a power-off ends the file there and is written over by the next one. The same
+// key again: the later record wins.
 struct PackRecord { uint64_t key; uint32_t vertex, size, sum, zero; };
 static_assert(sizeof(PackRecord) == 24);
 static const char kPackPath[] = "shadercache/shaders.pack";
@@ -1518,9 +1906,9 @@ static bool PackStore(uint64_t key, bool vertex, std::vector<uint8_t>&& data) {
     s_src_mem[std::make_pair(key, vertex)] = std::move(data);
     return ok;
 }
-// Preparation at boot (prepare_switch.c; no device needed). The caller's thread
-// makes GLSL of the SPIR-V, a second one turns that into DKSH with uam (the slower
-// half) and stores it.
+// reWW: preparation at boot (prepare_switch.c; no device needed). The caller's
+// thread makes GLSL of the SPIR-V, a second one turns that into DKSH with uam (the
+// slower half) and stores it: no thread runs glslang or uam that did not before.
 struct PrepJob { uint64_t key; bool vertex; int banjo; uint32_t cube_slots, flat_slots; std::string glsl; };
 static std::mutex s_prep_lock;
 static std::condition_variable s_prep_cond;
@@ -1591,6 +1979,21 @@ extern "C" unsigned resot_dk_prep_end(int drop, unsigned* failed, double* uam_se
     return s_prep_done.load() - s_prep_failed.load();
 }
 extern "C" unsigned resot_dk_prep_count(void) { return s_prep_done.load(); }
+static int PrepQueue(PrepJob&& j);
+// reWW: the same for a program already in GLSL (reww_ps_glsl.h).
+extern "C" int resot_dk_prep_glsl(const char* glsl, uint64_t key, uint32_t flat_slots, uint32_t cube_slots) {
+    if (!glsl || !*glsl || !key) return 0;
+    return PrepQueue(PrepJob{key, false, -1, cube_slots, flat_slots, glsl});
+}
+// 1 queued (or compiled here when there is no second thread), 0 failed.
+extern "C" int resot_dk_prep_spirv(const uint32_t* code, size_t bytes, int vertex, uint64_t key, int banjo) {
+    std::string error;
+    PrepJob j{key, vertex != 0, banjo, 0, 0, {}};
+    if (!code || bytes < 20 || bytes % 4 || !key) return 0;
+    j.glsl = ToGlsl(code, bytes / 4, vertex != 0, error, &j.cube_slots, &j.flat_slots);
+    if (j.glsl.empty()) return 0;
+    return PrepQueue(std::move(j));
+}
 static int PrepQueue(PrepJob&& j) {
     if (!s_prep_running) {
         const bool ok = PrepCompile(j);
@@ -1606,17 +2009,22 @@ static int PrepQueue(PrepJob&& j) {
     s_prep_cond.notify_all();
     return 1;
 }
-// 1 queued (or compiled here when there is no second thread), 0 failed.
-extern "C" int resot_dk_prep_spirv(const uint32_t* code, size_t bytes, int vertex, uint64_t key, int banjo) {
-    std::string error;
-    PrepJob j{key, vertex != 0, banjo, 0, 0, {}};
-    if (!code || bytes < 20 || bytes % 4 || !key) return 0;
-    j.glsl = ToGlsl(code, bytes / 4, vertex != 0, error, &j.cube_slots, &j.flat_slots);
-    if (j.glsl.empty()) return 0;
-    return PrepQueue(std::move(j));
+// A program already compiled under another key (an earlier build's): stored under
+// this one too, not compiled again. 1 done, 0 no such program.
+extern "C" int resot_dk_src_cache_alias(uint64_t key, uint64_t from, int vertex) {
+    std::vector<uint8_t> copy;
+    {
+        std::lock_guard<std::mutex> hold(s_src_mem_lock);
+        auto it = s_src_mem.find(std::make_pair(from, vertex != 0));
+        if (it == s_src_mem.end()) return 0;
+        copy = it->second;
+    }
+    PackStore(key, vertex != 0, std::move(copy));
+    s_prep_done++;
+    return 1;
 }
-// Is key in the source cache? 1 yes, 0 no (the index is complete), -1 not known
-// yet (the preload has not finished). Never touches the SD card.
+// reWW: is key in the source cache? 1 yes, 0 no (the index is complete), -1 not
+// known yet (the preload has not finished). Never touches the SD card.
 extern "C" int resot_dk_src_cache_known(uint64_t key, int vertex) {
     SrcPreloadStart();
     if (s_src_mem_state.load() != 2) return -1;
@@ -1665,6 +2073,7 @@ done:
     return s;
 }
 
+static SDL_GPUShader* ShaderFromGlsl(const std::string& glsl, SDL_GPUShaderStage stage, uint32_t cube_slots, uint32_t flat_slots);
 SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice*, const SDL_GPUShaderCreateInfo* ci) {
     if (ci->format != SDL_GPU_SHADERFORMAT_SPIRV || ci->code_size < 20 || ci->code_size % 4) {
         SDL_SetError("SPIR-V shaders only");
@@ -1681,8 +2090,16 @@ SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice*, const SDL_GPUShaderCreateInfo
         SDL_SetError("SPIR-V to GLSL failed");
         return nullptr;
     }
+    return ShaderFromGlsl(glsl, ci->stage, cube_slots, flat_slots);
+}
+// reWW: a pixel program the renderer wrote itself (reww_ps_glsl.h), for g_resot_src_key.
+extern "C" SDL_GPUShader* resot_dk_shader_from_glsl(const char* glsl, uint32_t flat_slots, uint32_t cube_slots) {
+    return ShaderFromGlsl(glsl, SDL_GPU_SHADERSTAGE_FRAGMENT, cube_slots, flat_slots);
+}
+static SDL_GPUShader* ShaderFromGlsl(const std::string& glsl, SDL_GPUShaderStage stage, uint32_t cube_slots, uint32_t flat_slots) {
+    const bool vertex = stage == SDL_GPU_SHADERSTAGE_VERTEX;
     std::vector<uint8_t> dksh = Dksh(glsl, vertex);
-    SDL_GPUShader* s = MakeShader(dksh, ci->stage, cube_slots, flat_slots);
+    SDL_GPUShader* s = MakeShader(dksh, stage, cube_slots, flat_slots);
     if (!s) {
         SDL_SetError("DKSH compilation failed");
         return nullptr;
@@ -1847,6 +2264,7 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice*) {
     c->pass_n = 0; c->draw_count = 0; c->index_count = 0;
     c->uniform_chunk = 0;
     c->uniform_used = 0;
+    c->uniform_flushed_chunk = 0; c->uniform_flushed = 0;
     c->present_slot = -1;
     c->pipeline = nullptr;
     c->stencil_ref = 0;
@@ -1874,9 +2292,21 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice*) {
     return c;
 }
 
+static void DrawListPresent(SDL_GPUCommandBuffer* c);   // reWW diag
 // RESOT_FRAME_DUMP="35,75,100": the presented frame at those seconds after the
 // device was created, written to shots/frame-<seconds>.bmp in the working
 // folder (sdmc:/switch/rePOP). Screenshots that need no screen capture.
+
+// reWW: RESOT_FRAME_DUMP_EVERY=<k>: a burst takes every k-th presented frame
+// (default 1), so a burst of 40 at k=3 covers ~2-5 s of play (an attack chain).
+static bool DumpThisFrame() {
+    static unsigned every = 0, tick = 0;
+    if (!every) {
+        const char* e = std::getenv("RESOT_FRAME_DUMP_EVERY");
+        every = e && std::atoi(e) > 1 ? unsigned(std::atoi(e)) : 1;
+    }
+    return every == 1 || (tick++ % every) == 0;
+}
 
 static void WriteBmp(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h) {
     FILE* f = std::fopen(path, "wb");
@@ -1948,6 +2378,7 @@ static void ClearNewTargets(SDL_GPUCommandBuffer* c) {
         if (g_new_targets.empty()) return;
         todo.swap(g_new_targets);
     }
+    c->work++;
     for (SDL_GPUTexture* t : todo) {
         bool depth = IsDepth(t->format);
         for (uint32_t level = 0; level < t->levels; level++)
@@ -2001,6 +2432,7 @@ static void SplitList(SDL_GPUCommandBuffer* c, uint32_t at = kSplitEntries) {
     if (c->splits < at) return;
     KeepRingRoom(c);
     if (c->ring_first == ~0ull) c->ring_first = g_ring_entries.load();
+    FlushUniforms(c);   // reWW: before the GPU can read them
     DkCmdList list = dkCmdBufFinishList(c->cb);
     DkFence f;
     uint64_t start = g_ring_entries.load();
@@ -2081,7 +2513,60 @@ static void LimitInFlight(SDL_GPUCommandBuffer* c) {
     }
 }
 
+// reWW diag (camera invert hunt): RESOT_RAM_DUMP=<s>,<s>... writes guest RAM
+// (0 .. total RAM) to shots/ram-<s>.bin at those seconds. Off by default.
+extern "C" ptrdiff_t g_xbox_mem_offset;
+extern "C" size_t g_xbox_total_ram;
+extern "C" int guest_vmem_accessible(uint32_t address, uint32_t bytes);
+static void RamDumpTick() {
+    static int on = -1;
+    static std::vector<unsigned> secs;
+    static size_t next = 0;
+    if (on < 0) {
+        const char* e = std::getenv("RESOT_RAM_DUMP");
+        on = e && *e;
+        for (const char* p = e; on && *p;) {
+            secs.push_back(unsigned(std::strtoul(p, nullptr, 10)));
+            p = std::strchr(p, ',');
+            if (!p) break;
+            p++;
+        }
+    }
+    if (!on || next >= secs.size()) return;
+    if (DumpElapsedTicks() < armNsToTicks(uint64_t(secs[next]) * 1000000000ull)) return;
+    char path[96];
+    std::snprintf(path, sizeof path, "shots/ram-%u.bin", secs[next]);
+    next++;
+    size_t n = g_xbox_total_ram ? g_xbox_total_ram : (64u << 20);
+    if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite((const void*)((uintptr_t)g_xbox_mem_offset), 1, n, f);
+        std::fclose(f);
+        std::fprintf(stderr, "[RAMDUMP] %s (%zu bytes)\n", path, n);
+    }
+    // The title's own heap lives above the mirrors (guest_vmem.c, 0x74000000..):
+    // committed pages as they are, the others as zeros, up to the last one.
+    const uint32_t lo = 0x74000000u, top = 0x7FFE0000u;
+    uint32_t last = 0;
+    for (uint32_t va = lo; va < top; va += 4096) if (guest_vmem_accessible(va, 4096)) last = va;
+    if (!last) return;
+    std::snprintf(path, sizeof path, "shots/vm-%u.bin", secs[next - 1]);
+    if (FILE* f = std::fopen(path, "wb")) {
+        static const char zero[65536] = {};
+        static char page[65536];
+        for (uint32_t va = lo; va <= last; va += sizeof page) {
+            for (uint32_t o = 0; o < sizeof page; o += 4096)
+                std::memcpy(page + o, guest_vmem_accessible(va + o, 4096)
+                    ? (const char*)((uintptr_t)g_xbox_mem_offset + va + o) : zero, 4096);
+            std::fwrite(page, 1, sizeof page, f);
+        }
+        std::fclose(f);
+        std::fprintf(stderr, "[RAMDUMP] %s 0x%08X..0x%08X\n", path, lo, last + 4096);
+    }
+}
+
 static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
+    RamDumpTick();
+    SettleCopies(c);   // reWW: a held copy barrier (CopyHazard)
     LimitInFlight(c);
     KeepRingRoom(c);
     if (c->ring_first == ~0ull) c->ring_first = g_ring_entries.load();
@@ -2091,15 +2576,23 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
     uint32_t dump_w = 0, dump_h = 0;
     unsigned dump_sec = 0;
     // Minus + L (input_switch.c): the next 12 presented frames, for flicker.
-    static unsigned burst_left, burst_id, burst_k;
+    static unsigned burst_left, burst_id, burst_k, burst_skip;
     if (g_resot_dump_request) {
         g_resot_dump_request = 0;
         if (!burst_left) {   // a press during a capture does not restart it
-            burst_left = 12; burst_id++; burst_k = 0;
-            Log("frame capture %u requested (12 frames)", burst_id);
+            // reWW: RESOT_DUMP_BURST_LEN=n frames per capture (default 12).
+            static unsigned burst_len;
+            if (!burst_len) {
+                const char* e = std::getenv("RESOT_DUMP_BURST_LEN");
+                burst_len = e && std::atoi(e) > 0 ? unsigned(std::atoi(e)) : 12;
+            }
+            burst_left = g_resot_dump_count ? g_resot_dump_count : burst_len; burst_k = burst_skip = 0;
+            burst_id = g_resot_dump_id ? g_resot_dump_id : burst_id + 1; g_resot_dump_id = 0;
+            Log("frame capture %u requested (%u frames)", burst_id, burst_left);
         }
     }
-    if (c->present_slot >= 0 && burst_left) {
+    // reT2T: the test command "!shots N EVERY" takes one frame of EVERY
+    if (c->present_slot >= 0 && burst_left && (g_resot_dump_step < 2 || burst_skip++ % g_resot_dump_step == 0)) {
         SDL_GPUTexture* t = &g_swap_tex[c->present_slot];
         dump_w = t->w; dump_h = t->h; dump_sec = 0;
         g_dump_burst_index = 0;
@@ -2116,7 +2609,8 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
         }
     } else
     if (c->present_slot >= 0 && g_dump_next < g_dump_secs.size() &&
-        (armGetSystemTick() - g_dump_start) >= armNsToTicks(uint64_t(g_dump_secs[g_dump_next]) * 1000000000ull)) {
+        DumpElapsedTicks() >= armNsToTicks(uint64_t(g_dump_secs[g_dump_next]) * 1000000000ull) &&
+        DumpThisFrame()) {
         g_dump_user_id = 0;
         SDL_GPUTexture* t = &g_swap_tex[c->present_slot];
         // RESOT_FRAME_DUMP_BURST=<n>: n presented frames in a row at each
@@ -2140,22 +2634,52 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
             GpuBarrier(c, DkBarrier_Full, 0);
         }
     }
+    // reWW diag: with a dump, the glow target too (B8G8R8A8; channels swapped in the BMP).
+    Alloc aux;
+    uint32_t aux_w = 0, aux_h = 0;
+    if (dump && g_resot_aux_dump_tex && !g_resot_aux_dump_tex->swapchain) {
+        SDL_GPUTexture* t = g_resot_aux_dump_tex;
+        aux_w = t->w; aux_h = t->h;
+        aux = HeapTake(kHeapTransfer, aux_w * aux_h * 4, 256);
+        if (aux) {
+            DkImageView v;
+            View(t, v, 0, 0, false);
+            DkImageRect r = {0, 0, 0, aux_w, aux_h, 1};
+            DkCopyBuf to = {aux.gpu(), aux_w * 4, aux_h};
+            GpuBarrier(c, DkBarrier_Full, 0);
+            dkCmdBufCopyImageToBuffer(c->cb, &v, &r, &to, 0);
+            GpuBarrier(c, DkBarrier_Full, 0);
+        }
+    }
     Trace("submit", uint32_t(c->serial), uint32_t(c->present_slot));
     if (c->gpu_time) dkCmdBufReportCounter(c->cb, DkCounter_Timestamp, c->gpu_time.gpu() + 16);
+    FlushUniforms(c);   // reWW: before the GPU can read them
     DkCmdList list = dkCmdBufFinishList(c->cb);
     for (auto* b : c->transfers) b->last_use = c->serial;
+    DkFence present_fence;
+    bool present_handed = false;
     {
         std::lock_guard<std::mutex> hold(g_queue_lock);
         if (dkQueueIsInErrorState(g_queue)) {
             GpuStalled("queue in an error state before a submit");
         } else {
             dkQueueSubmitCommands(g_queue, list);
-            if (c->present_slot >= 0 && g_swapchain) dkQueuePresentImage(g_queue, g_swapchain, c->present_slot);
+            if (c->present_slot >= 0 && g_swapchain) {
+                uint32_t want = g_swap_interval_want.exchange(0);
+                if (want && g_swap_interval && want != g_swap_interval) {
+                    g_swap_interval = want;
+                    dkSwapchainSetSwapInterval(g_swapchain, g_swap_interval);
+                    Log("swap interval %u (frame cap)", g_swap_interval);
+                }
+                if (present_async::Signal(&present_fence)) present_handed = true;
+                else dkQueuePresentImage(g_queue, g_swapchain, c->present_slot);
+            }
         }
         dkQueueSignalFence(g_queue, &c->fence, true);
         dkQueueFlush(g_queue);
         if (dkQueueIsInErrorState(g_queue)) GpuStalled("queue in an error state after a submit");
     }
+    if (present_handed) present_async::Hand(c->present_slot, &present_fence);   // reWW
     {
         std::lock_guard<std::recursive_mutex> hold(g_res_lock);
         c->open = false;
@@ -2174,16 +2698,119 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
             last_present = now;
             presents++;
             g_resot_nx_presents++;   // the FPS counter during movies (fb_present.c)
+            {   // reWW: RESOT_SPEED_AB=1 native routines, 2 small token ring, 4 memory look-ahead (add them
+                // up for several at once; 8: the three in turn): on for 32 frames, off for 32, the title
+                // thread's CPU time of each summed ("[AB]", every 320 frames). The two halves see the same
+                // scene, which two runs never do.
+                static int ab = -1, turns, on = 1;
+                static uint64_t t0, ticks[2]; static unsigned n[2], k, logs;
+                if (ab < 0) { const char *e = getenv("RESOT_SPEED_AB"); ab = e ? atoi(e) & 15 : 0; if (ab & 8) { turns = 1; ab = 1; } }
+                if (ab && ++k % 32 == 0 && __atomic_load_n(&g_resot_thread_count, __ATOMIC_ACQUIRE) > 0) {
+                    uint64_t t = 0;
+                    if (R_SUCCEEDED(svcGetInfo(&t, InfoType_ThreadTickCount, g_resot_threads[0], ~0ull))) {
+                        if (t0) { ticks[on] += t - t0; n[on] += 32; }
+                        t0 = t;
+                        on = !on;
+                        if (ab & 1) g_resot_native_math = on;
+                        if (ab & 2) nv2a_direct_warm_set(on);
+                        if (ab & 4) g_resot_pf_on = on;
+                        if (++logs % 10 == 0 && n[0] && n[1]) {
+                            Log("[AB] speed switch %d: title on %.3f off %.3f ms CPU/frame (%u + %u frames)", ab,
+                                double(armTicksToNs(ticks[1])) / 1e6 / n[1], double(armTicksToNs(ticks[0])) / 1e6 / n[0], n[1], n[0]);
+                            ticks[0] = ticks[1] = 0; n[0] = n[1] = 0;
+                            if (turns) {
+                                g_resot_native_math = 1; nv2a_direct_warm_set(1); g_resot_pf_on = 1;
+                                ab = ab == 4 ? 1 : ab * 2; on = 1;
+                            }
+                        }
+                    }
+                }
+            }
             uint64_t span = now - window_start;
             if (span >= armNsToTicks(5000000000ull)) {
                 double secs = double(armTicksToNs(span)) / 1e9;
                 Log("perf: %.1f fps, worst frame %.1f ms, %.1f submits/frame", presents / secs,
                     double(armTicksToNs(worst_gap)) / 1e6, double(submits) / presents);
+                {   // reWW: the title thread's own CPU time (core ticks) this window, and the look-ahead A/B.
+                    static int ab = -1;
+                    static uint64_t title_ticks0;
+                    if (ab < 0) {
+                        const char *e = getenv("RESOT_PREFETCH");
+                        if (e && *e == '0') g_resot_pf_on = 0;
+                        e = getenv("RESOT_PF_AB");
+                        ab = e && *e == '1';
+                    }
+                    uint64_t tt = 0;
+                    if (__atomic_load_n(&g_resot_thread_count, __ATOMIC_ACQUIRE) > 0 &&
+                        R_SUCCEEDED(svcGetInfo(&tt, InfoType_ThreadTickCount, g_resot_threads[0], ~0ull))) {
+                        if (title_ticks0)
+                            Log("[PF] look-ahead %s: title %.2f ms CPU/frame, %.1f fps", g_resot_pf_on ? "on " : "off",
+                                double(armTicksToNs(tt - title_ticks0)) / 1e6 / presents, presents / secs);
+                        title_ticks0 = tt;
+                    }
+                    if (ab) g_resot_pf_on = !g_resot_pf_on;
+                    // reWW (StevensND's NFSMW-Renut idea, ultimate base port 758): core 3 for the
+                    // guest threads on and off by window, every thread but the title's re-masked.
+                    static int core3_ab = -1;
+                    static uint64_t c3_ticks0;
+                    if (core3_ab < 0) {
+                        const char *e = getenv("RESOT_CORE3_AB");
+                        core3_ab = e && *e == '1' && resot_nx_core3_allowed();
+                    }
+                    if (core3_ab) {
+                        unsigned n = __atomic_load_n(&g_resot_thread_count, __ATOMIC_ACQUIRE);
+                        if (n && tt && c3_ticks0)
+                            Log("[CORE3] guest threads %s core 3: title %.2f ms CPU/frame, %.1f fps, worst %.1f ms",
+                                g_resot_core3_on ? "on " : "off", double(armTicksToNs(tt - c3_ticks0)) / 1e6 / presents,
+                                presents / secs, double(armTicksToNs(worst_gap)) / 1e6);
+                        c3_ticks0 = tt;
+                        g_resot_core3_on = !g_resot_core3_on;
+                        u32 m = g_resot_core3_on ? 0xF : 0x7;
+                        for (unsigned i = 1; i < n && i < 64; i++)
+                            if (g_resot_thread_kind[i] && strcmp(g_resot_thread_kind[i], "title"))
+                                svcSetThreadCoreMask(g_resot_threads[i], 2, m);
+                    }
+                    // reWW (2026-12-18): core 0 for the title alone, by window. Every other thread
+                    // prefers core 2 but may run on core 0 while the title waits (mask 0x7); Horizon
+                    // does not time-slice equal priorities, so the title, woken, can sit behind one
+                    // until it blocks. RESOT_CORE0_AB=1 flips those threads between 0x7 and 0x6
+                    // every window ([CORE0] lines); the executor (mask 0x2) is left alone.
+                    static int core0_ab = -1;
+                    static uint64_t c0_ticks0;
+                    static bool core0_only;
+                    if (core0_ab < 0) { const char *e = getenv("RESOT_CORE0_AB"); core0_ab = e && *e == '1'; }
+                    if (core0_ab) {
+                        unsigned n = __atomic_load_n(&g_resot_thread_count, __ATOMIC_ACQUIRE);
+                        if (n && tt && c0_ticks0)
+                            Log("[CORE0] core 0 %s: title %.2f ms CPU/frame, %.1f fps, worst %.1f ms",
+                                core0_only ? "title only " : "shared     ", double(armTicksToNs(tt - c0_ticks0)) / 1e6 / presents,
+                                presents / secs, double(armTicksToNs(worst_gap)) / 1e6);
+                        c0_ticks0 = tt;
+                        core0_only = !core0_only;
+                        for (unsigned i = 1; i < n && i < 64; i++) {
+                            s32 ideal = 0; u64 cur = 0;
+                            if (!g_resot_thread_kind[i] || !strcmp(g_resot_thread_kind[i], "title")) continue;
+                            if (R_FAILED(svcGetThreadCoreMask(&ideal, &cur, g_resot_threads[i]))) continue;
+                            if (!(cur & 1) && cur != 0x6) continue;          /* the executor (0x2) and others */
+                            u64 want = core0_only ? (cur & ~1ull) : (cur | 1ull);
+                            if (want != cur) svcSetThreadCoreMask(g_resot_threads[i], ideal == 0 ? 2 : ideal, (u32)want);
+                        }
+                    }
+                }
                 // What each frame asked of the GPU, and how long the GPU took
                 // (start to end of each command buffer, summed per frame).
                 uint32_t lists = g_stats.gpu_lists.exchange(0);
                 uint64_t gns = g_stats.gpu_ns.exchange(0);
                 (void)lists;
+                {   // rePOP: RESOT_GPU_AB=N (env.txt): the pixel shortcuts with these bits (g_repop_gpu_try) on in one report, off in the next
+                    static int bits = -1;
+                    if (bits < 0) { const char* e = std::getenv("RESOT_GPU_AB"); bits = e ? std::atoi(e) & 7 : 0; }
+                    if (bits) {
+                        Log("[GPUAB] bits %d %s: gpu %.2f ms/frame busy, %.2f span, %.0f draws, %.1f fps", bits, g_repop_gpu_try & bits ? "ON " : "off",
+                            g_stats.busy_ns.load() / 1e6 / presents, double(gns) / 1e6 / presents, g_stats.draws.load() / double(presents), presents / secs);
+                        g_repop_gpu_try ^= bits;
+                    }
+                }
                 Log("gpu: %.1f ms/frame span, %.1f busy in passes; per frame: %.1f passes, %.1f copy passes, %.0f draws, "
                     "%.1f full barriers, %.1f fragment barriers, %.1f L2 flushes, %.1f descriptor and %.2f shader "
                     "invalidations, %.2f textures and %.2f samplers made, %.0f KB uploaded",
@@ -2196,6 +2823,17 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
                     g_stats.code_inval.exchange(0) / double(presents),
                     g_stats.textures_made.exchange(0) / double(presents),
                     g_stats.samplers_made.exchange(0) / double(presents), g_stats.upload_kb.exchange(0) / double(presents));
+                Log("copy passes per frame: %.1f buffer uploads only, %.1f texture uploads only, %.1f texture copies only, "
+                    "%.1f mixed or other; %.1f opening full barriers; %.1f right after another copy pass; %.1f copies under a held barrier",
+                    g_stats.cp_kind[1].exchange(0) / double(presents), g_stats.cp_kind[2].exchange(0) / double(presents),
+                    g_stats.cp_kind[4].exchange(0) / double(presents),
+                    (g_stats.cp_kind[0].exchange(0) + g_stats.cp_kind[3].exchange(0) + g_stats.cp_kind[5].exchange(0) +
+                     g_stats.cp_kind[6].exchange(0) + g_stats.cp_kind[7].exchange(0)) / double(presents),
+                    g_stats.cp_open_full.exchange(0) / double(presents), g_stats.cp_back_to_back.exchange(0) / double(presents),
+                    g_stats.cp_merged.exchange(0) / double(presents));
+                Log("geometry ring per frame: %.1f written by the CPU, %.1f copied by the GPU; %u waits for the GPU, %u parts still being read when their turn came",
+                    g_stats.ring_direct.exchange(0) / double(presents), g_stats.ring_copied.exchange(0) / double(presents),
+                    g_stats.ring_waits.exchange(0), g_stats.ring_kept.exchange(0));
                 {
                     uint32_t k = g_stats.kickoffs.exchange(0);
                     uint64_t ke = g_stats.kickoff_entries.exchange(0);
@@ -2221,6 +2859,7 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
             }
         }
     }
+    if (c->present_slot >= 0) DrawListPresent(c);
     if (dump) {
         WaitFence(&c->fence, "frame dump");
         armDCacheFlush(dump.cpu(), dump.size);
@@ -2232,10 +2871,23 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
         if (g_dump_user_id) QueueShot(path, dump.cpu(), dump_w, dump_h);
         else {
             WriteBmp(path, dump.cpu(), dump_w, dump_h);
-            Log("frame dump: %s (%ux%u)", path, dump_w, dump_h);
+            Log("frame dump: %s (%ux%u) at %d%% resolution (from %d%%, %u frames ago)", path, dump_w, dump_h, resot_nx_drs_percent(), resot_nx_drs_prev(), resot_nx_drs_age());
+            {   // reWW diag: with RESOT_GLOW_LOG=3 a timed dump counts as a Minus+L press (GLOWEV lists around it)
+                static int glow_log = -1;
+                if (glow_log < 0) { const char* e = std::getenv("RESOT_GLOW_LOG"); glow_log = e && *e == '3'; }
+                if (glow_log) g_resot_dump_presses++;
+            }
+        }
+        if (aux) {
+            armDCacheFlush(aux.cpu(), aux.size);
+            char apath[80];
+            std::snprintf(apath, sizeof apath, "%.*s-glow.bmp", int(std::strlen(path) - 4), path);
+            if (g_dump_user_id) QueueShot(apath, aux.cpu(), aux_w, aux_h);
+            else WriteBmp(apath, aux.cpu(), aux_w, aux_h);
         }
         std::lock_guard<std::recursive_mutex> hold(g_res_lock);
         g_heaps[kHeapTransfer].Give(dump);
+        if (aux) g_heaps[kHeapTransfer].Give(aux);
     }
     if (out) {
         auto* f = new SDL_GPUFence();
@@ -2249,7 +2901,7 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
 // deko3d (and libnx) end the process through diagAbortWithResult: on a GPU
 // channel error that is an svcBreak, a crash report and a console that hangs
 // while it is written. Linked with --wrap (CMakeLists.txt), it lands here
-// instead: the result and the last GPU commands go to the log, and rePOP
+// instead: the result and the last GPU commands go to the log, and reWW
 // exits the way a stall does, releasing the GPU.
 // deko3d's Queue::checkError asks the GPU channel why it failed and, in a
 // release build, says nothing. Wrapped (CMakeLists.txt) to log the answer:
@@ -2393,9 +3045,16 @@ bool SDL_WaitAndAcquireGPUSwapchainTexture(SDL_GPUCommandBuffer* c, SDL_Window* 
         if (early && c->splits) { SplitList(c, 1); g_stats.early_submits++; }
     }
     {
-        std::lock_guard<std::mutex> hold(g_queue_lock);
         uint64_t t0 = armGetSystemTick();
-        c->present_slot = dkQueueAcquireImage(g_queue, g_swapchain);
+        DkFence nf;
+        int slot = present_async::Take(&nf);   // reWW: dequeued by the present thread
+        std::lock_guard<std::mutex> hold(g_queue_lock);
+        if (slot >= 0) {
+            dkQueueWaitFence(g_queue, &nf);
+            c->present_slot = slot;
+        } else {
+            c->present_slot = dkQueueAcquireImage(g_queue, g_swapchain);
+        }
         g_stats.wait_acquire_ns += armTicksToNs(armGetSystemTick() - t0);
     }
     if (c->present_slot < 0) return true;   // nothing this time, as SDL allows
@@ -2407,6 +3066,7 @@ bool SDL_WaitAndAcquireGPUSwapchainTexture(SDL_GPUCommandBuffer* c, SDL_Window* 
 
 // ── uniforms ──
 
+static bool GpxPushOn(); static void GpxPush(int stage, const void* data, uint32_t n);   // rePOP diag, below
 static void PushUniform(SDL_GPUCommandBuffer* c, DkStage stage, Uint32 slot, const void* data, Uint32 length) {
     if (!length || slot >= DK_NUM_UNIFORM_BUFS) return;
     if (length > DK_UNIFORM_BUF_MAX_SIZE) length = DK_UNIFORM_BUF_MAX_SIZE;   // the hardware's limit
@@ -2415,6 +3075,7 @@ static void PushUniform(SDL_GPUCommandBuffer* c, DkStage stage, Uint32 slot, con
     c->splits++;
     Alloc a = UniformSpace(c, length);
     std::memcpy(a.cpu(), data, length);
+    if (slot == 0 && GpxPushOn()) GpxPush(stage == DkStage_Fragment, data, length);   // rePOP diag
     dkCmdBufBindUniformBuffer(c->cb, stage, slot, a.gpu(), Align(length, 16));
     int si = stage == DkStage_Fragment ? 1 : 0;
     c->ubo_addr[si][slot] = a.gpu();
@@ -2432,8 +3093,10 @@ void SDL_PushGPUFragmentUniformData(SDL_GPUCommandBuffer* c, Uint32 slot, const 
 
 SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* c, const SDL_GPUColorTargetInfo* colors,
                                           Uint32 num_colors, const SDL_GPUDepthStencilTargetInfo* depth) {
+    SettleCopies(c);   // reWW: a held copy barrier (CopyHazard)
     SplitList(c);   // only between passes: split inside one, the 3D menu came out solid red
     ClearNewTargets(c);
+    c->work++;
     // A fragment barrier at every pass start (58 a frame in console run 19's
     // heaviest scene, where the executor waited ~13 ms a frame for the GPU)
     // is needed only when this pass writes a texture that draws since the
@@ -2455,6 +3118,13 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* c, const SDL_GPU
     DkImageView views[DK_MAX_RENDER_TARGETS], dview;
     const DkImageView* ptrs[DK_MAX_RENDER_TARGETS];
     num_colors = std::min<Uint32>(num_colors, DK_MAX_RENDER_TARGETS);
+    c->pass_ncolor = num_colors; c->self_slots = 0;
+    c->pass_depth = depth ? depth->texture : nullptr;
+    c->draw_epoch = 0;   // the pass's first draw marks its targets (SelfReadBarrier)
+    for (Uint32 i = 0; i < num_colors; i++) c->pass_color[i] = colors[i].texture;
+    for (uint32_t slot = 0; slot < 32; slot++)   // slots kept from before this pass
+        for (Uint32 i = 0; i < num_colors; i++)
+            if (c->tex_ptr[slot] && c->tex_ptr[slot] == colors[i].texture) c->self_slots |= 1u << slot;
     // The render area is the smallest of the targets: the hardware does not
     // keep a draw inside each surface, so a depth buffer smaller than the
     // colour target (or the reverse) is written past its end -- a GPU page
@@ -2528,6 +3198,7 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* c, const SDL_GPU
 void SDL_EndGPURenderPass(SDL_GPURenderPass* pass) {
     SDL_GPUCommandBuffer* c = pass->cmd;
     c->pipeline = nullptr;
+    c->pass_ncolor = 0; c->self_slots = 0; c->pass_depth = nullptr;
     // The pass's end (written by the ROP once its fragments are done): pass
     // times without the gaps between passes, where the GPU waited for the
     // executor's next piece or for a swapchain image.
@@ -2653,6 +3324,13 @@ void SDL_BindGPUFragmentSamplers(SDL_GPURenderPass* pass, Uint32 first, const SD
         uint32_t slot = (first + i) & 31, bit = 1u << slot;
         pass->cmd->tex_want[slot] = handles[i];
         pass->cmd->tex_known |= bit;
+        pass->cmd->tex_ptr[slot] = b[i].texture;
+        {   // reWW: does this slot read a target the open pass draws into?
+            bool self = false;
+            for (uint32_t k = 0; k < pass->cmd->pass_ncolor && !self; k++)
+                self = b[i].texture && b[i].texture == pass->cmd->pass_color[k];
+            if (self) pass->cmd->self_slots |= bit; else pass->cmd->self_slots &= ~bit;
+        }
         if (b[i].texture && b[i].texture->desc >= 0 && b[i].texture->cube) pass->cmd->tex_cube |= bit;
         else pass->cmd->tex_cube &= ~bit;
     }
@@ -2685,9 +3363,9 @@ static void BindTexturesForDraw(SDL_GPUCommandBuffer* c) {
     if (!used || g_dummy_sampler < 0) return;
     DkResHandle desired[32];
     uint32_t lo = 32, hi = 0;
-    for (uint32_t slot = 0; slot < 32 && slot < DK_NUM_TEXTURE_BINDINGS; slot++) {
-        uint32_t bit = 1u << slot;
-        if (!(used & bit)) continue;
+    static_assert(DK_NUM_TEXTURE_BINDINGS >= 32, "one bit a slot");
+    for (uint32_t left = used; left; left &= left - 1) {   // reT2T: the slots in use only, not all 32 at every draw
+        uint32_t slot = uint32_t(__builtin_ctz(left)), bit = 1u << slot;
         bool cube = want_cube & bit;
         bool ok = (c->tex_known & bit) && (cube == bool(c->tex_cube & bit));
         int dummy = cube ? g_dummy_cube : g_dummy_image;
@@ -2719,16 +3397,151 @@ static void BindTexturesForDraw(SDL_GPUCommandBuffer* c) {
     g_stats.texture_binds++;
 }
 
+// reWW (in-place rectangles): a draw that reads a target it renders into
+// (another rectangle of it: WW's glow levels) sees earlier draws' pixels only
+// after a texture barrier (finish fragments, drop texture-cache lines), and a
+// draw after it must not overwrite what it may still be reading. So: a
+// fragment barrier before such a draw, and before the draw after one, whenever
+// a draw was recorded since the last barrier. Copies did this before (a copy
+// pass, its full barriers and a pass break for each rectangle).
+// The epochs say "written / sampled since the last barrier" (w_epoch, s_epoch:
+// SDL_BeginGPURenderPass, SDL_BindGPUFragmentSamplers). A barrier inside a pass
+// starts a new epoch while the pass keeps writing its targets and the draws keep
+// sampling their textures, so both are marked again in the new epoch: else a
+// later pass would read this pass's last pixels without a barrier.
+static void SelfReadBarrier(SDL_GPUCommandBuffer* c) {
+    uint32_t used = c->pipeline ? (c->pipeline->fs_cube_slots | c->pipeline->fs_flat_slots) : 0;
+    bool reads_self = (c->self_slots & used) != 0;
+    if ((reads_self || c->self_epoch == g_barrier_epoch) && c->draw_epoch == g_barrier_epoch)
+        GpuBarrier(c, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    if (c->draw_epoch != g_barrier_epoch) {   // first draw since a barrier
+        for (uint32_t k = 0; k < c->pass_ncolor; k++)
+            if (c->pass_color[k]) const_cast<SDL_GPUTexture*>(c->pass_color[k])->w_epoch = g_barrier_epoch;
+        if (c->pass_depth) const_cast<SDL_GPUTexture*>(c->pass_depth)->w_epoch = g_barrier_epoch;
+        for (uint32_t slot = 0; slot < 32; slot++)
+            if ((used >> slot & 1u) && c->tex_ptr[slot])
+                const_cast<SDL_GPUTexture*>(c->tex_ptr[slot])->s_epoch = g_barrier_epoch;
+    }
+    c->draw_epoch = g_barrier_epoch;
+    if (reads_self) c->self_epoch = g_barrier_epoch;
+}
+
+// reWW diag: RESOT_DRAW_LIST="88,105": at those seconds, every draw of one frame
+// with the pixels it really drew (SamplesPassed around it), its target, program,
+// blending and textures: what a slow picture is made of, also in the emulator,
+// which has no GPU times. g_dl_label: the renderer's own words for the next draw.
+extern "C" { int g_resot_draw_list = 0; char g_resot_draw_label[256]; }
+namespace {
+struct DrawRow { uint32_t n, tw, th, fs, gprs, t0w, t0h, t0f, t0l, mask; DkBlendState bs; bool blend, ztest, zwrite; uint32_t zcmp; char label[256]; };
+std::vector<DrawRow> g_dl_rows; Alloc g_dl_mem; constexpr uint32_t kDlMax = 3000;
+// rePOP diag: RESOT_GLOW_PX=1: while "!shots" takes its pictures, every small draw without depth test (the steps of the glow, the display) with the pixels
+// it really drew, its places and a sum over its constants; printed 1.5 s after the series, "[GPX] SERIES PICTURE ..." belongs to burst-SERIES-PICTURE.
+struct GpxRow { uint32_t frame, id, k, n, tw, th, t0w, t0h, vh, fh; const void *t, *t0; DkScissor sc; DkViewport vp; uint32_t mask; DkBlendState bs; bool blend, sten, dep; };
+std::vector<GpxRow> g_gpx; Alloc g_gpx_mem; constexpr uint32_t kGpxMax = 8000; uint32_t g_gpx_frame; bool g_gpx_run; uint32_t g_gpx_h[2];
+bool GpxOn() { static int on = -1; if (on < 0) { const char* e = std::getenv("RESOT_GLOW_PX"); on = e && *e == '1'; } return on != 0; }
+void GpxHash(int stage, const void* d, uint32_t n) {
+    uint32_t h = 2166136261u; const uint8_t* b = static_cast<const uint8_t*>(d);
+    for (uint32_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    g_gpx_h[stage] = h;
+}
+int GpxBegin(SDL_GPUCommandBuffer* c, uint32_t n) {
+    const SDL_GPUGraphicsPipeline* p = c->pipeline;
+    if (!g_gpx_run || !g_gpx_mem || n > 64 || p->ds.depthTestEnable || g_gpx.size() >= kGpxMax) return -1;
+    const SDL_GPUTexture *t = c->pass_ncolor ? c->pass_color[0] : nullptr, *t0 = c->tex_ptr[0];
+    g_gpx.push_back({g_gpx_frame, 0, 0, n, c->target_w, c->target_h, t0 ? t0->w : 0, t0 ? t0->h : 0, g_gpx_h[0], g_gpx_h[1], t, t0, c->scissor, c->viewport, p->cws.masks, p->bs,
+                     bool(p->cs.blendEnableMask & 1), bool(p->ds.stencilTestEnable), c->pass_depth != nullptr});
+    int i = int(g_gpx.size()) - 1;
+    dkCmdBufReportCounter(c->cb, DkCounter_SamplesPassed, g_gpx_mem.gpu() + i * 32);
+    return -2 - i;
+}
+int DlBegin(SDL_GPUCommandBuffer* c, uint32_t n) {
+    if (g_gpx_run) return GpxBegin(c, n);
+    if (!g_resot_draw_list || !g_dl_mem || g_dl_rows.size() >= kDlMax) return -1;
+    const SDL_GPUGraphicsPipeline* p = c->pipeline;
+    const SDL_GPUTexture* t = c->tex_ptr[0];
+    DrawRow r = {n, c->target_w, c->target_h, p->fs_sz, p->fs_gprs, t ? t->w : 0, t ? t->h : 0, t ? uint32_t(t->dk_format) : 0, t ? t->levels : 0,
+                 p->cws.masks, p->bs, bool(p->cs.blendEnableMask & 1), bool(p->ds.depthTestEnable), bool(p->ds.depthWriteEnable), uint32_t(p->ds.depthCompareOp), {}};
+    std::snprintf(r.label, sizeof r.label, "%s", g_resot_draw_label); g_resot_draw_label[0] = 0;
+    int i = int(g_dl_rows.size()); g_dl_rows.push_back(r);
+    dkCmdBufReportCounter(c->cb, DkCounter_SamplesPassed, g_dl_mem.gpu() + i * 32);
+    return i;
+}
+void DlEnd(SDL_GPUCommandBuffer* c, int i) {
+    if (i <= -2) { dkCmdBufReportCounter(c->cb, DkCounter_SamplesPassed, g_gpx_mem.gpu() + (-2 - i) * 32 + 16); return; }
+    if (i >= 0) dkCmdBufReportCounter(c->cb, DkCounter_SamplesPassed, g_dl_mem.gpu() + i * 32 + 16);
+}
+}
+static bool GpxPushOn() { return GpxOn(); }
+static void GpxPush(int stage, const void* data, uint32_t n) { GpxHash(stage, data, n); }
+// At a present: prints the frame just listed, and starts the next one when its second has come.
+extern "C" { volatile unsigned g_resot_draw_list_ask; }
+static void DrawListPresent(SDL_GPUCommandBuffer* c) {
+    if (GpxOn()) {   // rePOP diag
+        static int wait; static uint32_t last_id, last_k;
+        if (!g_gpx_mem) { g_gpx_mem = HeapTake(kHeapTransfer, kGpxMax * 32, 256); if (g_gpx_mem) { std::memset(g_gpx_mem.cpu(), 0, g_gpx_mem.size); armDCacheFlush(g_gpx_mem.cpu(), g_gpx_mem.size); } }
+        if (g_dump_user_id && (g_dump_user_id != last_id || g_dump_user_k != last_k)) {   // this frame was a picture of a series
+            last_id = g_dump_user_id; last_k = g_dump_user_k; wait = 90;
+            for (size_t i = g_gpx.size(); i-- && g_gpx[i].frame == g_gpx_frame;) { g_gpx[i].id = last_id; g_gpx[i].k = last_k; }
+            g_gpx_run = true;
+        } else if (wait && --wait == 88) g_gpx_run = false;
+        else if (!wait && !g_gpx.empty()) {
+            armDCacheFlush(g_gpx_mem.cpu(), g_gpx_mem.size);
+            const uint64_t* v = reinterpret_cast<const uint64_t*>(g_gpx_mem.cpu());
+            for (size_t i = 0; i < g_gpx.size(); i++) {
+                const GpxRow& r = g_gpx[i]; if (!r.k) continue;
+                std::fprintf(stderr, "[GPX] %u %u to %05X %ux%u px %llu of %u n %u t0 %05X %ux%u sc %u,%u,%u,%u vp %g,%g,%g,%g z%g..%g b%d %u/%u m%x s%d d%d v %08X f %08X\n", r.id, r.k,
+                    unsigned(uintptr_t(r.t) >> 4) & 0xFFFFF, r.tw, r.th, (unsigned long long)(v[i * 4 + 2] - v[i * 4]), r.tw * r.th, r.n, unsigned(uintptr_t(r.t0) >> 4) & 0xFFFFF, r.t0w, r.t0h,
+                    r.sc.x, r.sc.y, r.sc.width, r.sc.height, r.vp.x, r.vp.y, r.vp.width, r.vp.height, r.vp.near, r.vp.far, r.blend, r.bs.srcColorBlendFactor, r.bs.dstColorBlendFactor,
+                    r.mask & 15, r.sten, r.dep, r.vh, r.fh);
+            }
+            g_gpx.clear(); std::memset(g_gpx_mem.cpu(), 0, g_gpx_mem.size); armDCacheFlush(g_gpx_mem.cpu(), g_gpx_mem.size);
+        }
+        g_gpx_frame++;
+    }
+    static std::vector<unsigned> secs; static size_t next; static int init;
+    if (!init++) if (const char* e = std::getenv("RESOT_DRAW_LIST")) {
+        for (char* end; *e; e = *end ? end + 1 : end) { unsigned s = unsigned(std::strtoul(e, &end, 10)); if (end == e) break; secs.push_back(s); }
+        g_dl_mem = HeapTake(kHeapTransfer, kDlMax * 32, 256);
+    }
+    static int late;   // the emulator writes the counts some time after the fence
+    if (g_resot_draw_list) { g_resot_draw_list = 0; late = 60; return; }
+    if (late && --late) return;
+    if (!g_dl_rows.empty()) {
+        WaitFence(&c->fence, "draw list");
+        armDCacheFlush(g_dl_mem.cpu(), g_dl_mem.size);
+        const uint64_t* v = reinterpret_cast<const uint64_t*>(g_dl_mem.cpu());
+        uint64_t total = 0;
+        for (size_t i = 0; i < g_dl_rows.size(); i++) {
+            const DrawRow& r = g_dl_rows[i]; uint64_t px = v[i * 4 + 2] - v[i * 4]; total += px;
+            std::fprintf(stderr, "[DL] %zu %ux%u px %llu layers %.2f n %u fs %u r%u blend %d %u/%u op%u mask %x z %d%d c%u t0 %ux%u f%u L%u %s\n", i, r.tw, r.th,
+                (unsigned long long)px, double(px) / (double(r.tw) * r.th), r.n, r.fs, r.gprs, r.blend, r.bs.srcColorBlendFactor, r.bs.dstColorBlendFactor, r.bs.colorBlendOp,
+                r.mask & 15, r.ztest, r.zwrite, r.zcmp, r.t0w, r.t0h, r.t0f, r.t0l, r.label);
+        }
+        std::fprintf(stderr, "[DL] end: %zu draws, %llu pixels\n", g_dl_rows.size(), (unsigned long long)total);
+        g_dl_rows.clear();
+    }
+    const unsigned asked = g_resot_draw_list_ask;   // "!list N" of a live test run (RESOT_DRAW_LIST must be set, 99999 = only when asked)
+    if (g_dl_mem && (asked || (next < secs.size() && DumpElapsedTicks() >= armNsToTicks(uint64_t(secs[next]) * 1000000000ull)))) {
+        if (asked) { g_resot_draw_list_ask = 0; std::fprintf(stderr, "[DL] listing the frame at place %u\n", asked - 1); }
+        else { std::fprintf(stderr, "[DL] listing the frame at %u s\n", secs[next]); next++; }
+        g_resot_draw_list = 1;
+        std::memset(g_dl_mem.cpu(), 0, kDlMax * 32); armDCacheFlush(g_dl_mem.cpu(), kDlMax * 32);
+    }
+}
+
 void SDL_DrawGPUPrimitives(SDL_GPURenderPass* pass, Uint32 vertices, Uint32 instances, Uint32 first_vertex,
                            Uint32 first_instance) {
     SDL_GPUCommandBuffer* c = pass->cmd;
     if (!c->pipeline) return;
     SplitTest(c);
     BindTexturesForDraw(c);
+    SelfReadBarrier(c);
     g_stats.draws++;
-    c->draw_count++; c->index_count += vertices;
+    c->draw_count++; c->index_count += vertices; c->work++;
     Trace("draw", vertices, instances, first_vertex);
+    int dl = DlBegin(c, vertices);
     dkCmdBufDraw(c->cb, c->pipeline->prim, vertices, instances, first_vertex, first_instance);
+    DlEnd(c, dl);
 }
 
 void SDL_DrawGPUIndexedPrimitives(SDL_GPURenderPass* pass, Uint32 indices, Uint32 instances, Uint32 first_index,
@@ -2745,10 +3558,13 @@ void SDL_DrawGPUIndexedPrimitives(SDL_GPURenderPass* pass, Uint32 indices, Uint3
     }
     SplitTest(c);
     BindTexturesForDraw(c);
+    SelfReadBarrier(c);
     g_stats.draws++;
-    c->draw_count++; c->index_count += indices;
+    c->draw_count++; c->index_count += indices; c->work++;
     Trace("drawindexed", indices, first_index, uint32_t(vertex_offset), instances);
+    int dl = DlBegin(c, indices);
     dkCmdBufDrawIndexed(c->cb, c->pipeline->prim, indices, instances, first_index, vertex_offset, first_instance);
+    DlEnd(c, dl);
 }
 
 // ── copies ──
@@ -2757,8 +3573,9 @@ SDL_GPUCopyPass* SDL_BeginGPUCopyPass(SDL_GPUCommandBuffer* c) {
     SplitList(c);
     ClearNewTargets(c);
     g_stats.copy_passes++;
-    // What was drawn before may read what this pass writes.
-    Hazards(c, DkBarrier_Full, 0);
+    // What was drawn before may read what this pass writes: a full barrier
+    // before the first copy that needs one (CopyPrelude).
+    c->copy_barrier = true; c->copy_cmds = 0;
     return &c->copy_pass;
 }
 
@@ -2770,7 +3587,41 @@ void SDL_EndGPUCopyPass(SDL_GPUCopyPass* pass) {
     // memory the CPU wrote needs it, and that is dropped once per command
     // buffer (SDL_AcquireGPUCommandBuffer). On the Tegra an L2 flush per copy
     // pass is a full write-back and refill -- free in Ryujinx, not on the console.
-    GpuBarrier(pass->cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+    SDL_GPUCommandBuffer* c = pass->cmd;
+    c->copy_barrier = false;
+    if (!c->copy_cmds) return;   // reWW: an empty copy pass orders nothing
+    g_stats.cp_kind[c->copy_kinds & 7]++; c->copy_kinds = 0;
+    c->work_at_copy_end = c->work + 1; // the closing barrier below is not work
+    if (LazyCopyBarrier() && !c->copy_download) { c->copy_pending = true; return; }
+    c->copy_download = false;
+    GpuBarrier(c, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+}
+
+// reWW: before each copy. The pass's opening full barrier is skipped when the
+// GPU work recorded since the last full barrier is none (back-to-back copy
+// passes: WW's bloom snapshots four rectangles in a row) or when the copy only
+// appends to a ring nothing recorded reads (RESOT_UploadHostToGPURing).
+// Console WW fight: 82 full barriers a frame (Ryujinx memo1), 2 per copy pass.
+// reWW (lazy barriers): the opening barrier is also skipped when everything
+// since the last full barrier was copies (held copy barriers, or the bloom's
+// rectangles one after another), unless this copy touches what they touched
+// (CopyHazard); such a copy takes a full barrier whatever needs_order says.
+static void CopyPrelude(SDL_GPUCopyPass* pass, bool needs_order, const void* src = nullptr, const void* dst = nullptr) {
+    SDL_GPUCommandBuffer* c = pass->cmd;
+    bool lazy = LazyCopyBarrier();
+    bool only_copies = lazy && c->work - c->work_at_full == c->copy_work_since_full;
+    if (needs_order && c->copy_barrier) {
+        if (c->work != c->work_at_full && !only_copies) { Hazards(c, DkBarrier_Full, 0); g_stats.cp_open_full++; }
+        c->copy_barrier = false;
+    }
+    if (lazy) {
+        if (CopyHazard(c, src, dst)) { Hazards(c, DkBarrier_Full, 0); g_stats.cp_open_full++; }
+        else if (c->copy_pending) g_stats.cp_merged++;
+        CopyNote(c, src, dst);
+        c->copy_work_since_full++;
+    }
+    if (c->copy_cmds == 0 && c->work + 1 == c->work_at_copy_end) g_stats.cp_back_to_back++;
+    c->copy_cmds++; c->work++;
 }
 
 // A backing becomes busy the moment a copy from it is recorded, not at Submit:
@@ -2819,6 +3670,7 @@ constexpr uint64_t kStageFlushBytes = 16u << 20;
 
 static void FlushMidway(SDL_GPUCommandBuffer* c) {
     Trace("flushmidway", uint32_t(c->staging_total >> 10));
+    FlushUniforms(c);   // reWW: before the GPU can read them
     DkCmdList list = dkCmdBufFinishList(c->cb);
     DkFence f;
     {
@@ -2870,6 +3722,7 @@ void SDL_UploadToGPUBuffer(SDL_GPUCopyPass* pass, const SDL_GPUTransferBufferLoc
     if (!dst->size || src->offset >= t->size || dst->offset >= dst->buffer->size) return;
     uint32_t bytes = std::min<uint32_t>(std::min<uint32_t>(dst->size, t->size - src->offset),
                                         dst->buffer->size - dst->offset);
+    CopyPrelude(pass, true, nullptr, dst->buffer); pass->cmd->copy_kinds |= 1;
     Trace("uploadbuf", dst->offset, bytes, dst->buffer->size);
     DkGpuAddr from = Stage(pass->cmd, t->backings[t->current].mem.cpu() + src->offset, bytes);
     dkCmdBufCopyBuffer(pass->cmd->cb, from, dst->buffer->mem.gpu() + dst->offset, bytes);
@@ -2881,7 +3734,35 @@ void SDL_UploadToGPUBuffer(SDL_GPUCopyPass* pass, const SDL_GPUTransferBufferLoc
 extern "C" void RESOT_UploadHostToGPUBuffer(SDL_GPUCopyPass* pass, const void* data, const SDL_GPUBufferRegion* dst) {
     if (!dst->size || dst->offset >= dst->buffer->size) return;
     uint32_t bytes = std::min<uint32_t>(dst->size, dst->buffer->size - dst->offset);
+    CopyPrelude(pass, true, nullptr, dst->buffer); pass->cmd->copy_kinds |= 1;
     Trace("uploadhost", dst->offset, bytes, dst->buffer->size);
+    DkGpuAddr from = Stage(pass->cmd, static_cast<const uint8_t*>(data), bytes);
+    dkCmdBufCopyBuffer(pass->cmd->cb, from, dst->buffer->mem.gpu() + dst->offset, bytes);
+}
+
+// reWW: as RESOT_UploadHostToGPUBuffer, for an append ring: the caller
+// guarantees no recorded or in-flight GPU work reads the destination (fresh
+// space since the ring's last wrap, whose first upload uses the ordered call).
+// So no barrier before it; the copy pass's closing barrier still orders it
+// before the draws that read it.
+extern "C" void RESOT_UploadHostToGPURing(SDL_GPUCopyPass* pass, const void* data, const SDL_GPUBufferRegion* dst) {
+    if (!dst->size || dst->offset >= dst->buffer->size) return;
+    uint32_t bytes = std::min<uint32_t>(dst->size, dst->buffer->size - dst->offset);
+    CopyPrelude(pass, false, nullptr, dst->buffer); pass->cmd->copy_kinds |= 1;
+    Trace("uploadring", dst->offset, bytes, dst->buffer->size);
+    DkGpuAddr from = Stage(pass->cmd, static_cast<const uint8_t*>(data), bytes);
+    dkCmdBufCopyBuffer(pass->cmd->cb, from, dst->buffer->mem.gpu() + dst->offset, bytes);
+}
+
+// reT2T: a further upload of the same run, after one through RESOT_UploadHostToGPUBuffer: the caller guarantees that no copy of
+// this pass wrote or reads these bytes. Both calls above take a full barrier when the pass has already written to the same buffer
+// (CopyHazard), which was one stop of the whole GPU per new mesh: 500 of them in the frame that starts a level, 50 when a room
+// comes in.
+extern "C" void RESOT_UploadHostToGPUMore(SDL_GPUCopyPass* pass, const void* data, const SDL_GPUBufferRegion* dst) {
+    if (!dst->size || dst->offset >= dst->buffer->size) return;
+    uint32_t bytes = std::min<uint32_t>(dst->size, dst->buffer->size - dst->offset);
+    CopyPrelude(pass, false, nullptr, nullptr); pass->cmd->copy_kinds |= 1;
+    Trace("uploadmore", dst->offset, bytes, dst->buffer->size);
     DkGpuAddr from = Stage(pass->cmd, static_cast<const uint8_t*>(data), bytes);
     dkCmdBufCopyBuffer(pass->cmd->cb, from, dst->buffer->mem.gpu() + dst->offset, bytes);
 }
@@ -2895,6 +3776,14 @@ void SDL_UploadToGPUTexture(SDL_GPUCopyPass* pass, const SDL_GPUTextureTransferI
     uint32_t rows = src->rows_per_layer ? src->rows_per_layer : dst->h;
     if (!dst->w || !dst->h || src->offset >= tb->size) return;
     if (!RegionFits(t, dst->mip_level, dst->layer, dst->x, dst->y, dst->w, dst->h, "upload")) return;
+    // reT2T: the next level or face of the texture just uploaded: other bytes, so nothing to wait for (it was a full barrier for
+    // each: CopyHazard goes by texture). The same level twice, or anything recorded in between, is ordered as before.
+    SDL_GPUCommandBuffer* uc = pass->cmd;
+    const uint64_t bit = 1ull << ((dst->mip_level + 12u * dst->layer) & 63u);
+    if (uc->up_tex == t && uc->up_work == uc->work && !(uc->up_mask & bit)) { CopyPrelude(pass, false, nullptr, nullptr); uc->up_mask |= bit; }
+    else { CopyPrelude(pass, true, nullptr, t); uc->up_tex = t; uc->up_mask = bit; }
+    uc->up_work = uc->work;
+    uc->copy_kinds |= 2;
     Trace("uploadtex", dst->w, dst->h, dst->mip_level | (dst->layer << 8), t->w);
     uint32_t bytes = std::min<uint32_t>(pitch * (dst->h - 1) + dst->w * bpp, tb->size - src->offset);
     if (uint32_t bb = BlockBytes(t->format)) {
@@ -2914,6 +3803,7 @@ void SDL_UploadToGPUTexture(SDL_GPUCopyPass* pass, const SDL_GPUTextureTransferI
 void SDL_DownloadFromGPUTexture(SDL_GPUCopyPass* pass, const SDL_GPUTextureRegion* src,
                                 const SDL_GPUTextureTransferInfo* dst) {
     if (!RegionFits(src->texture, src->mip_level, src->layer, src->x, src->y, src->w, src->h, "download")) return;
+    CopyPrelude(pass, true, src->texture, nullptr); pass->cmd->copy_download = true;
     Trace("downloadtex", src->w, src->h, src->mip_level);
     auto& b = Using(pass->cmd, dst->transfer_buffer);
     const SDL_GPUTexture* t = src->texture;
@@ -2930,6 +3820,7 @@ void SDL_CopyGPUTextureToTexture(SDL_GPUCopyPass* pass, const SDL_GPUTextureLoca
                                  const SDL_GPUTextureLocation* dst, Uint32 w, Uint32 h, Uint32 d, bool) {
     if (!RegionFits(src->texture, src->mip_level, src->layer, src->x, src->y, w, h, "copy source") ||
         !RegionFits(dst->texture, dst->mip_level, dst->layer, dst->x, dst->y, w, h, "copy destination")) return;
+    CopyPrelude(pass, true, src->texture, dst->texture); pass->cmd->copy_kinds |= 4;
     Trace("copytex", w, h, src->texture->w, dst->texture->w);
     DkImageView sv, dv;
     View(src->texture, sv, src->mip_level, src->layer, true);

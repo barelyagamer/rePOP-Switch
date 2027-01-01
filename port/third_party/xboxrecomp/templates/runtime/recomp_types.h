@@ -304,6 +304,19 @@ static inline uint16_t recomp_fxam(double value) {
  * so a frndint lifted as rint() made both of them round to nearest.
  * NaN, the infinities and values already integral come back unchanged, and a
  * zero result keeps the operand's sign, as FRNDINT's does. */
+/* Decimal number to whole number as the Xbox's processor does it (cvttss2si): too big, or not a number = 80000000. The Switch's own instruction gives
+ * 7FFFFFFF and 0 (found 2026-12-31 by devdata/tools/sot/functest: the distance to volume table took the loud end instead of the quiet one). No branch. */
+static inline __attribute__((always_inline)) int32_t recomp_cvtt(float v)
+{
+#if defined(__aarch64__)
+    int32_t r;
+    __asm__("fcvtzs %w0, %s1\n\tfcmp %s1, %s2\n\tcsel %w0, %w0, %w3, mi" : "=&r"(r) : "w"(v), "w"(2147483648.0f), "r"((int32_t)0x80000000) : "cc");
+    return r;
+#else
+    return v >= -2147483648.0f && v < 2147483648.0f ? (int32_t)v : (int32_t)0x80000000;
+#endif
+}
+
 static inline double recomp_frndint(double value, uint16_t control) {
     double rounded;
     if (!isfinite(value)) return value;
@@ -426,6 +439,51 @@ void recomp_trace_esp(const char *name, const char *tag);
 /** Float/double memory access. */
 #define MEMF(addr)   (*(volatile float    *)XBOX_PTR(addr))
 #define MEMD(addr)   (*(volatile double   *)XBOX_PTR(addr))
+
+/* RE-WW: binary80 memory operands in the CRT's exp/pow dispatch. The x87
+ * register model remains binary64; decode the explicit integer bit and biased
+ * exponent rather than reading the first four bytes as an unrelated float.
+ * Stores encode a binary64 value exactly, touching only the ten guest bytes.
+ * This does not provide full x87 extended intermediate precision or payloads. */
+static inline double recomp_load80(uint32_t addr) {
+    uint64_t significand = 0;
+    uint16_t se = MEM16(addr + 8u);
+    unsigned exponent = se & 0x7fffu;
+    int i;
+    double value;
+    for (i = 0; i < 8; ++i)
+        significand |= (uint64_t)MEM8(addr + (uint32_t)i) << (i * 8);
+    if (exponent == 0x7fffu)
+        value = significand == UINT64_C(0x8000000000000000) ? INFINITY : NAN;
+    else if (exponent && !(significand >> 63))
+        value = NAN; /* unsupported unnormal encoding */
+    else
+        value = ldexp((double)significand,
+                      (int)(exponent ? exponent : 1u) - 16383 - 63);
+    return (se & 0x8000u) ? -value : value;
+}
+static inline void recomp_store80(uint32_t addr, double value) {
+    uint16_t se = signbit(value) ? 0x8000u : 0;
+    uint64_t significand;
+    int exponent, i;
+    value = fabs(value);
+    if (isnan(value)) {
+        se |= 0x7fffu;
+        significand = UINT64_C(0xc000000000000000);
+    } else if (isinf(value)) {
+        se |= 0x7fffu;
+        significand = UINT64_C(0x8000000000000000);
+    } else if (value == 0.0) {
+        significand = 0;
+    } else {
+        double fraction = frexp(value, &exponent);
+        se |= (uint16_t)(exponent + 16382);
+        significand = (uint64_t)ldexp(fraction, 64);
+    }
+    for (i = 0; i < 8; ++i)
+        MEM8(addr + (uint32_t)i) = (uint8_t)(significand >> (i * 8));
+    MEM16(addr + 8u) = se;
+}
 
 /* ================================================================
  * SSE / XMM register state

@@ -263,7 +263,17 @@ void xbox_WatchInit(void);
 /** Base VA for kernel data exports (XboxHardwareInfo, XboxKrnlVersion, etc.)
  *  These are kernel exports that are DATA, not functions. The game reads
  *  their thunk entries and dereferences them to access the data. */
-#define XBOX_KERNEL_DATA_BASE   0x00740000
+/* RE-T2T (found in Warrior Within, 2026-12-29): the inherited 0x00740000 lies in the game's own .data (0x0058C8C0..0x0093DABC), 1.3 MB into its static 1.5 MB work area
+ * 0x005F0828..0x00770828 (sub_000DBFC0), which films and loads fill. What reaches that far writes over the exports: the signature key (profiles then count as damaged, and
+ * what is saved is refused at the next start), the tick count, the object types; and the tick count goes into the game's data every millisecond. The page now lies between
+ * the end of the image (0x0096E900) and the stack (0x00A00000). */
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+#define XBOX_KERNEL_DATA_BASE   0x00980000
+#else
+/* rePOP (2026-12-29): Sands of Time had the same fault: 0x00740000 lies in .data (0x0042C1E0..0x0076C6DC), inside the seventh of eight 0x8004-byte render
+ * lists (0x0070A210..0x0074A230). The image ends at 0x0078C940; the page follows it, the stack follows the page. */
+#define XBOX_KERNEL_DATA_BASE   0x00790000
+#endif
 #define XBOX_KERNEL_DATA_SIZE   4096   /* 4 KB - plenty for all data exports */
 
 /* Offsets within the kernel data area */
@@ -386,7 +396,14 @@ typedef union RecompXmm {
 extern RECOMP_TLS uint32_t g_fs_base;
 #define XBOX_FS_BASE        g_fs_base
 
-#define XBOX_STACK_BASE     0x00780000
+/* RE-WW: the retail image ends at 0x0097B160 (XBE header base + size).
+ * Keep the complete 8 MB stack reservation above it. The inherited
+ * 0x00780000 base intersects WW .data even when a shallow stack hides it. */
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+#define XBOX_STACK_BASE     0x00A00000
+#else
+#define XBOX_STACK_BASE     0x007A0000   /* rePOP: was 0x00780000, inside the image's last 50 KB */
+#endif
 
 /** Initial ESP value (top of stack, 16-byte aligned). */
 #define XBOX_STACK_TOP      (XBOX_STACK_BASE + XBOX_STACK_SIZE - 16)

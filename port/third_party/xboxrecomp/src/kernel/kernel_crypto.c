@@ -54,6 +54,7 @@ typedef struct _SHA_INTERNAL {
 
 /* Software SHA-1 implementation - matches Xbox/FIPS exactly */
 
+#if !defined(__aarch64__)
 static ULONG sha1_rotate_left(ULONG value, int bits)
 {
     return (value << bits) | (value >> (32 - bits));
@@ -112,6 +113,42 @@ static void sha1_transform(ULONG state[5], const UCHAR buffer[64])
     state[4] += e;
 }
 
+#endif
+
+/* rePOP: SHA-1 with the processor's own instructions (Cortex-A57 has them): the game signs every save, and on the
+ * console that alone took a good part of the stop at a fountain. Same result as sha1_transform, checked by
+ * devdata/tools/sot/sha/test.c. */
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define RESOT_SHA1_BLOCKS 1
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("+crypto")))
+#endif
+static void sha1_blocks(uint32_t state[5], const uint8_t *p, size_t blocks)
+{
+    static const uint32_t K[4] = {0x5A827999u, 0x6ED9EBA1u, 0x8F1BBCDCu, 0xCA62C1D6u};
+    uint32x4_t abcd = vld1q_u32(state);
+    uint32_t e = state[4];
+    for (; blocks; blocks--, p += 64) {
+        const uint32x4_t abcd0 = abcd;
+        const uint32_t e0 = e;
+        uint32x4_t w[4];
+        for (int i = 0; i < 4; i++) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i * 16)));
+        for (int r = 0; r < 20; r++) {
+            const uint32x4_t now = w[r & 3], sum = vaddq_u32(now, vdupq_n_u32(K[r / 5]));
+            const uint32_t next = vsha1h_u32(vgetq_lane_u32(abcd, 0));
+            abcd = r < 5 ? vsha1cq_u32(abcd, e, sum) : r >= 10 && r < 15 ? vsha1mq_u32(abcd, e, sum) : vsha1pq_u32(abcd, e, sum);
+            e = next;
+            if (r < 16) w[r & 3] = vsha1su1q_u32(vsha1su0q_u32(now, w[(r + 1) & 3], w[(r + 2) & 3]), w[(r + 3) & 3]);
+        }
+        abcd = vaddq_u32(abcd, abcd0);
+        e += e0;
+    }
+    vst1q_u32(state, abcd);
+    state[4] = e;
+}
+#endif
+
 VOID __stdcall xbox_XcSHAInit(PXBOX_SHA_CONTEXT ShaContext)
 {
     if (!ShaContext)
@@ -146,11 +183,18 @@ VOID __stdcall xbox_XcSHAUpdate(PXBOX_SHA_CONTEXT ShaContext, const UCHAR* Input
 
     if (InputLength >= part_len) {
         memcpy(&ShaContext->Buffer[index], Input, part_len);
+#ifdef RESOT_SHA1_BLOCKS
+        _Static_assert(sizeof(ShaContext->State[0]) == 4, "SHA state words");
+        sha1_blocks((uint32_t *)ShaContext->State, ShaContext->Buffer, 1);
+        sha1_blocks((uint32_t *)ShaContext->State, &Input[part_len], (InputLength - part_len) / 64);
+        i = part_len + (InputLength - part_len) / 64 * 64;
+#else
         sha1_transform(ShaContext->State, ShaContext->Buffer);
 
         for (i = part_len; i + 63 < InputLength; i += 64) {
             sha1_transform(ShaContext->State, &Input[i]);
         }
+#endif
 
         index = 0;
     } else {

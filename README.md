@@ -103,15 +103,15 @@ The buttons follow their **position** on an Xbox controller:
 | --- | --- |
 | FPS counter | On / Off |
 | Frame cap | 30 / 60 FPS |
-| Resolution | 480p (default) / 540p / 720p |
+| Resolution | 480p / 540p / 720p (default) |
 | Infinite health | On / Off |
 | Infinite sand | On / Off |
 
 Up/Down picks a row, A (or Left/Right) changes it, and B closes the menu. While it is open the
 game keeps running but ignores your buttons, so open it from the pause menu during fights. Settings are saved in `SD:/switch/rePOP/resot-options.ini`.
 
-The resolution adjusts automatically when a scene is heavy, so 540p/720p are sharper in light
-scenes and step down in big fights.
+The resolution adjusts automatically: when a scene gets too heavy, the picture steps down a little
+for a moment.
 
 ## Saves
 
@@ -120,11 +120,23 @@ deleting the game.
 
 ## Known issues
 
-- The frame rate is 60 FPS most of the time and can dip to about 47–50 in large fights.
+- The game aims for 60 FPS. Short pauses while a new area loads are still possible.
 - Infinite health keeps your health bar full, but falls the game treats as fatal still end your life.
 - Some lighting may look different from the original in places.
 
 ## Changes
+
+**v2**
+- Much faster: the port now uses the engine of the
+  [The Two Thrones port](https://github.com/barelyagamer/reT2T-Switch).
+- Far fewer stutters: the game no longer pauses to build effects while you play.
+- 720p is now the default resolution. If you update from v1.x with 480p saved, it changes to 720p
+  once; you can pick 480p again in the settings menu.
+- Saving at a fountain no longer stops the picture for a moment.
+- Fixed a rare freeze after loading or going back to the menu.
+- Fixed the thin bright line at the top and left of the pause screen.
+- Fixed two calculation mistakes that could affect swinging parts, look angles and some far-away
+  sounds.
 
 **v1.2**
 - Shaders are now prepared once on the first start, to cut the stutters the first time something
@@ -182,7 +194,11 @@ See [NOTICE.md](NOTICE.md) for the full list.
   ChanseyIsTheBest (GPL-3.0): `port/switch/src/pgo_switch.c` is adapted from its `banjo_pgo.cpp`
   (from [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx)), and `port/switch/tools/pgo_merge.py`
   from its `pgo_merge.py` and `pgo_summary.py`. The method comes from
-  [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) by StevensND.
+  [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) by StevensND. The memory look-ahead also follows
+  renut_nx_ultimate_base.
+- [**NX Controller Integration Guide**](https://github.com/JohnJames29/NX-Controller-Integration-Guide)
+  by JohnJames29 and contributors: the reference for showing the Switch controller on the Controls
+  page (no code or pictures copied).
 - **libnx** and **deko3d** (devkitPro), **SPIRV-Cross**, **glslang**, **SDL3** headers.
 - **zlib** (boot splash).
 - Prince of Persia: The Sands of Time is © Ubisoft. This project is not affiliated with or
